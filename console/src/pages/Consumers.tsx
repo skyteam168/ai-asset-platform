@@ -1,6 +1,6 @@
 import { Alert, Button, Descriptions, Drawer, Form, Input, InputNumber, Modal, Select, Space, Tabs, Tag, Typography } from "antd";
 import { useState } from "react";
-import { get, post, put, type Page } from "../api";
+import { del, get, post, put, type Page } from "../api";
 import { useAuth } from "../auth";
 import { Clearance, JsonInput, jsonRule, JsonView, matches, OrgName, PageCard, PAGINATION, parseJson, Toolbar, useOrgs } from "../components";
 import { ListTable } from "../ListTable";
@@ -76,6 +76,7 @@ function ConsumerDrawer({ consumer, onClose }: { consumer: Consumer | null; onCl
           </Descriptions>
           <Tabs style={{ marginTop: 12 }} items={[
             { key: "bindings", label: t("用户绑定"), children: <Bindings consumer={consumer} /> },
+            { key: "profiles", label: t("Agent Profile"), children: <AgentProfiles consumer={consumer} /> },
             { key: "creds", label: t("凭据与公钥"), children: <Credentials consumer={consumer} /> },
             { key: "quota", label: t("配额"), children: <QuotaTab consumer={consumer} onDone={() => {/* consumers.reload called via prop not needed here */}} /> },
             { key: "webhooks", label: t("Webhook"), children: <Webhooks consumer={consumer} /> },
@@ -84,6 +85,101 @@ function ConsumerDrawer({ consumer, onClose }: { consumer: Consumer | null; onCl
         </>
       )}
     </Drawer>
+  );
+}
+
+interface AgentProfileRow {
+  id: string;
+  consumer_id: string;
+  company_id: string;
+  name: string;
+  domain_ids: string[];
+}
+
+function AgentProfiles({ consumer }: { consumer: Consumer }) {
+  const profiles = useLoad(
+    () => get<Page<AgentProfileRow>>(`/consumers/${consumer.id}/agent-profiles`),
+    [consumer.id],
+  );
+  const [form] = Form.useForm();
+  const act = useAction();
+  const { has } = useAuth();
+  const canManage = has("platform_admin", "company_admin");
+  return (
+    <Space direction="vertical" style={{ width: "100%" }}>
+      <Alert
+        type="info"
+        showIcon
+        message={t("同一消费方下用 Agent Profile 拆不同垂直 Agent 的授权；令牌带 agent_profile 声明后只看到对应 Grant。")}
+      />
+      {profiles.error && <Alert type="error" message={profiles.error} />}
+      <ListTable<AgentProfileRow>
+        rowKey="id"
+        size="small"
+        loading={profiles.loading}
+        pagination={false}
+        dataSource={profiles.data?.items ?? []}
+        locale={{ emptyText: t("尚未登记 Agent Profile") }}
+        columns={[
+          { title: t("名称"), dataIndex: "name", render: (v: string) => <Typography.Text code>{v}</Typography.Text> },
+          { title: "id", dataIndex: "id", render: (v: string) => <Typography.Text code copyable>{v}</Typography.Text> },
+          {
+            title: t("操作"),
+            key: "ops",
+            render: (_: unknown, r: AgentProfileRow) =>
+              canManage ? (
+                <Button
+                  size="small"
+                  danger
+                  onClick={() =>
+                    Modal.confirm({
+                      title: t("删除 Agent Profile {0}？", [r.name]),
+                      content: t("请先确认没有 Grant 仍指向该 Profile。"),
+                      onOk: async () => {
+                        if (
+                          await act(
+                            () => del(`/consumers/${consumer.id}/agent-profiles/${r.id}`),
+                            t("已删除"),
+                          )
+                        )
+                          profiles.reload();
+                      },
+                    })
+                  }
+                >
+                  {t("删除")}
+                </Button>
+              ) : null,
+          },
+        ]}
+      />
+      {canManage && (
+        <Form
+          form={form}
+          layout="inline"
+          style={{ marginTop: 8 }}
+          onFinish={async (v) => {
+            if (
+              await act(
+                () => post(`/consumers/${consumer.id}/agent-profiles`, { name: v.name, domain_ids: [] }),
+                t("已创建 Agent Profile"),
+              )
+            ) {
+              form.resetFields();
+              profiles.reload();
+            }
+          }}
+        >
+          <Form.Item
+            name="name"
+            rules={[{ required: true, pattern: /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/, message: t("字母数字开头，可含 - _") }]}
+          >
+            <Input placeholder="production / finance_writer" style={{ width: 220 }} />
+          </Form.Item>
+          <Button type="primary" htmlType="submit">{t("新建 Profile")}</Button>
+        </Form>
+      )}
+    </Space>
   );
 }
 

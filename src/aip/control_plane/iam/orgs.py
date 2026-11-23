@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -14,6 +16,8 @@ from aip.control_plane.iam.authz import Actor
 from aip.control_plane.iam.events import emit
 from aip.libs.common.errors import ErrorCode, PlatformError
 from aip.libs.common.ids import new_id, utcnow
+
+# load_actor 延迟导入，避免与 users 循环依赖；导入组织后需刷新 company_admin 子树缓存
 
 MAX_DEPTH = 6
 CHILD_TYPES = {
@@ -250,3 +254,142 @@ async def disable_org(conn: AsyncConnection, actor: Actor, org_id: uuid.UUID) ->
     )
     await emit(conn, "org.disabled", node.company_id, org_id, actor.user_id, {"subtree_size": len(ids)})
     return await get_org(conn, org_id)
+
+
+@dataclass
+class OrgImportResult:
+    batch_id: uuid.UUID
+    dry_run: bool
+    created: int
+    unchanged: int
+    errors: list[dict[str, Any]]
+
+
+async def import_orgs_csv(conn: AsyncConnection, actor: Actor, content: str, dry_run: bool) -> OrgImportResult:
+    """CSV 导入组织（本平台权威写入，非外部 OSS 同步）。
+
+    列：type, code, name, parent_code[, default_clearance]
+    type ∈ company|department|team；按依赖多轮创建，父节点须已存在或同批先出现。
+    """
+    batch = new_id()
+    reader = csv.DictReader(io.StringIO(content))
+    if not reader.fieldnames:
+        raise PlatformError(ErrorCode.INVALID_ARGUMENT, "CSV 缺少表头")
+    rows: list[tuple[int, dict[str, str]]] = []
+    for line, raw in enumerate(reader, start=2):
+        rows.append(
+            (
+                line,
+                {
+                    "type": (raw.get("type") or "").strip().lower(),
+                    "code": (raw.get("code") or "").strip(),
+                    "name": (raw.get("name") or "").strip(),
+                    "parent_code": (raw.get("parent_code") or "").strip(),
+                    "default_clearance": (raw.get("default_clearance") or "").strip(),
+                },
+            )
+        )
+    created = unchanged = 0
+    errors: list[dict[str, Any]] = []
+    existing = (
+        await conn.execute(select(t.org_unit.c.code, t.org_unit.c.id, t.org_unit.c.type, t.org_unit.c.status))
+    ).all()
+    code_to_id = {r.code: r.id for r in existing}
+    code_types = {r.code: r.type for r in existing}
+    code_status = {r.code: r.status for r in existing}
+    real_ids = set(code_to_id.values())
+    pending = rows
+    # 最多轮数 = 行数，避免环依赖死循环
+    for _ in range(max(len(pending), 1)):
+        if not pending:
+            break
+        next_pending: list[tuple[int, dict[str, str]]] = []
+        progress = False
+        for line, row in pending:
+            type_, code, name, parent_code = row["type"], row["code"], row["name"], row["parent_code"]
+            if type_ not in ("company", "department", "team") or not code or not name or not parent_code:
+                errors.append(
+                    {
+                        "line": line,
+                        "message": "type/code/name/parent_code 必填；type 为 company|department|team",
+                    }
+                )
+                progress = True
+                continue
+            if code in code_to_id:
+                unchanged += 1
+                progress = True
+                continue
+            parent_id = code_to_id.get(parent_code)
+            if parent_id is None:
+                next_pending.append((line, row))
+                continue
+            clearance: int | None = None
+            if row["default_clearance"]:
+                try:
+                    clearance = int(row["default_clearance"])
+                except ValueError:
+                    errors.append({"line": line, "message": "default_clearance 须为 1–4 整数"})
+                    progress = True
+                    continue
+                if clearance < 1 or clearance > 4:
+                    errors.append({"line": line, "message": "default_clearance 须为 1–4"})
+                    progress = True
+                    continue
+            try:
+                if not dry_run:
+                    org = await create_org(
+                        conn,
+                        actor,
+                        type_=type_,
+                        code=code,
+                        name=name,
+                        parent_id=parent_id,
+                        default_clearance=clearance,
+                    )
+                    code_to_id[code] = org.id
+                    code_types[code] = type_
+                    code_status[code] = "active"
+                    real_ids.add(org.id)
+                    # 本事务新建节点后刷新 Actor 子树，否则同批下级会误报无权
+                    if actor.user_id is not None:
+                        from aip.control_plane.iam import users as iam_users
+
+                        actor = await iam_users.load_actor(conn, actor.user_id)
+                else:
+                    # dry_run：用已加载/本批模拟的类型表校验，避免模拟 UUID 无法 get_org
+                    if code_status.get(parent_code) != "active":
+                        raise PlatformError(ErrorCode.INVALID_ARGUMENT, "父节点已停用")
+                    parent_type = code_types[parent_code]
+                    if type_ not in CHILD_TYPES[parent_type]:
+                        raise PlatformError(
+                            ErrorCode.INVALID_ARGUMENT, f"{parent_type} 下不能创建 {type_}"
+                        )
+                    if parent_id in real_ids:
+                        actor.require(
+                            actor.has("platform_admin")
+                            if type_ == "company"
+                            else actor.manages_org(parent_id)
+                        )
+                    else:
+                        # 父节点为本批 dry_run 先建：管理员即可（真导入仍走 create_org）
+                        actor.require(actor.has("platform_admin") or actor.has("company_admin"))
+                    code_to_id[code] = new_id()
+                    code_types[code] = type_
+                    code_status[code] = "active"
+                created += 1
+                progress = True
+            except PlatformError as e:
+                errors.append({"line": line, "message": e.detail or str(e.code)})
+                progress = True
+        pending = next_pending
+        if not progress:
+            break
+    for line, row in pending:
+        errors.append(
+            {
+                "line": line,
+                "message": f"父节点 {row['parent_code']} 不存在或不在本批可解析范围",
+            }
+        )
+    return OrgImportResult(batch, dry_run, created, unchanged, errors)

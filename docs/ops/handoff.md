@@ -198,4 +198,6 @@ write 类须显式配置 `probe`（可用 reconcile 查询参数）；漂移不�
 
 控制台逐步照做（简易接入 → 传输例外 → 门禁用例/验收 → G0–G8 → 授权 → AI 工作台 MCP）：见 [system-onboarding-runbook.md](system-onboarding-runbook.md)。
 
+写操作固定流程（垂直 Agent = `workflow` 资产 + Agent Profile 拆授权）：见 [vertical-agent-workflow.md](vertical-agent-workflow.md)（H59）。
+
 审批邮件：系统管理 →「邮件配置」启用 SMTP（密码进 OpenBao）；用户需维护邮箱。深链 `/console/#/approvals?focus=`。未配控制台时仍可用 `AIP_SMTP_*`。

@@ -49,67 +49,122 @@ export function OrgsPage() {
   const [orgOpen, setOrgOpen] = useState(false);
   const [userOpen, setUserOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const [orgImportOpen, setOrgImportOpen] = useState(false);
   const [drawerUser, setDrawerUser] = useState<User | null>(null);
   const [totpUri, setTotpUri] = useState<string | null>(null);
   const act = useAction();
+  const oidc = useLoad(
+    () => get<Page<{ name: string; enabled: boolean; stub?: boolean | null; authorization_url?: string | null }>>("/auth/providers"),
+    [],
+  );
   const tree = useMemo(() => buildTree(list), [list]);
   const scope = useMemo(() => (selected ? descendants(list, selected) : null), [list, selected]);
   const shown = (users.data?.items ?? []).filter((u) => !scope || scope.has(u.home_org_id));
   const sel = selected ? byId.get(selected) : undefined;
   const canManage = has("platform_admin", "company_admin");
+  const canCreateChild = Boolean(canManage && sel && sel.type !== "team" && sel.status === "active");
+  const oidcProv = oidc.data?.items.find((p) => p.name === "oidc");
 
   return (
-    <Row gutter={16}>
-      <Col span={8}>
-        <Card title={t("组织树")} bordered={false} style={{ borderRadius: 10 }} extra={canManage && sel && sel.type !== "team" && (
-          <Button size="small" onClick={() => setOrgOpen(true)}>{t("新建下级")}</Button>)}>
-          {/* defaultExpandAll 只在挂载时生效，等组织数据到了再挂载 */}
-          {tree.length > 0 && <Tree treeData={tree} defaultExpandAll selectedKeys={selected ? [selected] : []}
-            onSelect={(keys) => setSelected((keys[0] as string) ?? null)} />}
-          {sel && canManage && sel.type !== "group" && sel.status === "active" && (
-            <Button danger size="small" style={{ marginTop: 12 }} onClick={() => Modal.confirm({
-              title: t("停用 {0}？", [sel.code]), content: t("整个子树一起停用，其下用户的数据范围随之收缩。"),
-              onOk: async () => { await act(() => post(`/orgs/${sel.id}/disable`), t("已停用")); reloadOrgs(); },
-            })}>{t("停用该节点")}</Button>
+    <Space direction="vertical" size={16} style={{ width: "100%" }}>
+      <Alert
+        type="info"
+        showIcon
+        message={t("组织与部门在本平台维护；集团 OSS / OIDC 只用于登录身份，不自动同步外部部门或角色。")}
+        description={
+          oidcProv?.enabled
+            ? t("企业登录（OIDC）已启用{0}。导入用户时可填 external_id 完成绑定。", [oidcProv.stub ? t("（当前为 stub）") : ""])
+            : t("企业登录未启用：在部署环境配置 AIP_OIDC_* 后，登录页会出现「企业登录」。")
+        }
+      />
+      <Row gutter={16}>
+        <Col span={8}>
+          <Card
+            title={t("组织树")}
+            bordered={false}
+            style={{ borderRadius: 10 }}
+            extra={canManage && (
+              <Space size={4} wrap>
+                <Button size="small" onClick={() => setOrgImportOpen(true)}>{t("导入组织")}</Button>
+                <Button
+                  size="small"
+                  type="primary"
+                  disabled={!canCreateChild}
+                  onClick={() => setOrgOpen(true)}
+                >
+                  {sel?.type === "group" ? t("新建分公司") : t("新建部门")}
+                </Button>
+              </Space>
+            )}
+          >
+            {!sel && canManage && (
+              <Alert type="warning" showIcon style={{ marginBottom: 12 }} message={t("请先在左侧选中分公司或部门，再点「新建部门」。")} />
+            )}
+            {tree.length > 0 && <Tree treeData={tree} defaultExpandAll selectedKeys={selected ? [selected] : []}
+              onSelect={(keys) => setSelected((keys[0] as string) ?? null)} />}
+            {sel && (
+              <Descriptions size="small" column={1} style={{ marginTop: 12 }} bordered>
+                <Descriptions.Item label={t("类型")}>{orgTypeLabel(sel.type)}</Descriptions.Item>
+                <Descriptions.Item label={t("编码")}>{sel.code}</Descriptions.Item>
+                <Descriptions.Item label={t("名称")}>{sel.name}</Descriptions.Item>
+              </Descriptions>
+            )}
+            {sel && canManage && sel.type !== "group" && sel.status === "active" && (
+              <Button danger size="small" style={{ marginTop: 12 }} onClick={() => Modal.confirm({
+                title: t("停用 {0}？", [sel.code]), content: t("整个子树一起停用，其下用户的数据范围随之收缩。"),
+                onOk: async () => { await act(() => post(`/orgs/${sel.id}/disable`), t("已停用")); reloadOrgs(); },
+              })}>{t("停用该节点")}</Button>
+            )}
+          </Card>
+        </Col>
+        <Col span={16}>
+          <Card title={sel ? t("用户（{0} 子树）", [sel.code]) : t("用户（全部可见）")} bordered={false} style={{ borderRadius: 10 }} extra={canManage && (
+            <Space>
+              <Button size="small" onClick={() => setImportOpen(true)}>{t("导入用户（含 OSS 绑定）")}</Button>
+              <Button size="small" type="primary" onClick={() => setUserOpen(true)}>{t("新建用户")}</Button>
+            </Space>)}>
+            {users.error && <Alert type="error" message={users.error} />}
+            <ListTable<User> rowKey="id" loading={users.loading} dataSource={shown} pagination={{ ...PAGINATION, defaultPageSize: 15 }}
+              onRow={(r) => ({ onClick: () => setDrawerUser(r), style: { cursor: "pointer" } })}
+              columns={[
+                { title: t("姓名"), dataIndex: "display_name", render: (v) => <Typography.Link>{v}</Typography.Link> },
+                { title: t("登录名"), dataIndex: "login_name", render: (v) => v ?? "-" },
+                { title: t("工号"), dataIndex: "employee_no", render: (v) => v ?? "-" },
+                { title: t("主归属"), dataIndex: "home_org_id", render: (v) => <OrgName id={v} /> },
+                { title: t("有效密级"), dataIndex: "effective_clearance", render: (v) => <Clearance level={v} /> },
+                { title: t("状态"), dataIndex: "status", render: (v) => <StateTag state={v} /> },
+              ]} />
+          </Card>
+          {sel?.type === "company" && canManage && (
+            <div style={{ marginTop: 16 }}>
+              <BusinessRoles companyId={sel.id} companyCode={sel.code} />
+            </div>
           )}
-        </Card>
-      </Col>
-      <Col span={16}>
-        <Card title={sel ? t("用户（{0} 子树）", [sel.code]) : t("用户（全部可见）")} bordered={false} style={{ borderRadius: 10 }} extra={canManage && (
-          <Space>
-            <Button size="small" onClick={() => setImportOpen(true)}>{t("批量导入")}</Button>
-            <Button size="small" type="primary" onClick={() => setUserOpen(true)}>{t("新建用户")}</Button>
-          </Space>)}>
-          {users.error && <Alert type="error" message={users.error} />}
-          <ListTable<User> rowKey="id" loading={users.loading} dataSource={shown} pagination={{ ...PAGINATION, defaultPageSize: 15 }}
-            onRow={(r) => ({ onClick: () => setDrawerUser(r), style: { cursor: "pointer" } })}
-            columns={[
-              { title: t("姓名"), dataIndex: "display_name", render: (v) => <Typography.Link>{v}</Typography.Link> },
-              { title: t("登录名"), dataIndex: "login_name", render: (v) => v ?? "-" },
-              { title: t("工号"), dataIndex: "employee_no", render: (v) => v ?? "-" },
-              { title: t("主归属"), dataIndex: "home_org_id", render: (v) => <OrgName id={v} /> },
-              { title: t("有效密级"), dataIndex: "effective_clearance", render: (v) => <Clearance level={v} /> },
-              { title: t("状态"), dataIndex: "status", render: (v) => <StateTag state={v} /> },
-            ]} />
-        </Card>
-        {sel?.type === "company" && canManage && (
-          <div style={{ marginTop: 16 }}>
-            <BusinessRoles companyId={sel.id} companyCode={sel.code} />
-          </div>
-        )}
-      </Col>
+        </Col>
+      </Row>
       <NewOrgModal open={orgOpen} parent={sel} onClose={() => setOrgOpen(false)} onDone={reloadOrgs} />
       <NewUserModal open={userOpen} defaultOrg={selected} onClose={() => setUserOpen(false)}
         onDone={(u) => { users.reload(); if (u.totp_provisioning_uri) setTotpUri(u.totp_provisioning_uri); }} />
       <ImportModal open={importOpen} onClose={() => setImportOpen(false)} onDone={users.reload} />
+      <OrgImportModal open={orgImportOpen} onClose={() => setOrgImportOpen(false)} onDone={reloadOrgs} />
       <UserDrawer user={drawerUser} canManage={canManage} orgList={list} onClose={() => setDrawerUser(null)} />
       <Modal open={Boolean(totpUri)} title={t("TOTP 绑定信息（只显示这一次）")} onOk={() => setTotpUri(null)}
         onCancel={() => setTotpUri(null)} cancelButtonProps={{ style: { display: "none" } }}>
         <Alert type="warning" showIcon message={t("请让用户立即导入验证器。关闭后无法再次查看。")} style={{ marginBottom: 12 }} />
         <Typography.Paragraph copyable code style={{ wordBreak: "break-all" }}>{totpUri}</Typography.Paragraph>
       </Modal>
-    </Row>
+    </Space>
   );
+}
+
+function orgTypeLabel(type: string): string {
+  const map: Record<string, string> = {
+    group: t("集团"),
+    company: t("分公司"),
+    department: t("部门"),
+    team: t("团队"),
+  };
+  return map[type] ?? type;
 }
 
 interface BizRole {
@@ -206,15 +261,24 @@ function NewOrgModal(p: { open: boolean; parent?: OrgUnit; onClose: () => void; 
   const act = useAction();
   const childTypes = p.parent?.type === "group" ? ["company"] : ["department", "team"];
   return (
-    <Modal open={p.open} title={t("在 {0} 下新建", [p.parent?.code ?? ""])} onCancel={p.onClose} onOk={() => form.submit()} destroyOnClose>
+    <Modal
+      open={p.open}
+      title={t("在 {0} 下新建{1}", [p.parent?.code ?? "", p.parent?.type === "group" ? t("分公司") : t("部门/团队")])}
+      onCancel={p.onClose}
+      onOk={() => form.submit()}
+      destroyOnClose
+    >
       <Form form={form} layout="vertical" preserve={false} initialValues={{ type: childTypes[0] }}
         onFinish={async (v) => {
+          if (!p.parent) return;
           const r = await act(() => post("/orgs", { ...v, parent_id: p.parent!.id }), t("已创建"));
           if (r) { p.onClose(); p.onDone(); }
         }}>
-        <Form.Item name="type" label={t("类型")}><Select options={childTypes.map((x) => ({ value: x, label: x }))} /></Form.Item>
+        <Form.Item name="type" label={t("类型")}>
+          <Select options={childTypes.map((x) => ({ value: x, label: orgTypeLabel(x) }))} />
+        </Form.Item>
         <Form.Item name="code" label={t("编码")} rules={[{ required: true }]}><Input placeholder={t("如 VN01-WH")} /></Form.Item>
-        <Form.Item name="name" label={t("名称")} rules={[{ required: true }]}><Input /></Form.Item>
+        <Form.Item name="name" label={t("名称")} rules={[{ required: true }]}><Input placeholder={t("如 仓储部")} /></Form.Item>
         <Form.Item name="default_clearance" label={t("默认密级（缺省继承上级）")}><InputNumber min={1} max={4} /></Form.Item>
       </Form>
     </Modal>
@@ -269,6 +333,7 @@ function UserDrawer({ user, canManage, orgList, onClose }: {
       </Descriptions>
       <Tabs items={[
         { key: "roles", label: t("角色"), children: <UserRolesTab userId={user.id} canManage={canManage} orgList={orgList} /> },
+        { key: "external", label: t("企业身份绑定"), children: <UserExternalTab userId={user.id} canManage={canManage} /> },
         { key: "clearance", label: t("密级申请"), children: <UserClearanceTab userId={user.id} canManage={canManage} /> },
         { key: "webauthn", label: t("安全密钥"), children: <UserWebAuthnTab userId={user.id} canManage={canManage} /> },
       ]} />
@@ -478,10 +543,104 @@ function UserClearanceTab({ userId, canManage }: { userId: string; canManage: bo
   );
 }
 
-interface ImportResult { batch_id: string; dry_run: boolean; created: number; unchanged: number; errors: { line: number; message: string }[] }
+interface ImportResult {
+  batch_id: string;
+  dry_run: boolean;
+  created: number;
+  updated?: number;
+  unchanged: number;
+  errors: { line: number; message: string }[];
+}
+
+function UserExternalTab({ userId, canManage }: { userId: string; canManage: boolean }) {
+  const binds = useLoad(
+    () => get<Page<{ provider: string; external_id: string; user_id: string }>>(`/users/${userId}/external-logins`),
+    [userId],
+  );
+  const [form] = Form.useForm();
+  const act = useAction();
+  return (
+    <Space direction="vertical" style={{ width: "100%" }}>
+      <Alert
+        type="info"
+        showIcon
+        message={t("绑定集团 OSS / OIDC 的用户唯一标识（如 sub）。登录时只验身份，不读取外部部门或角色。")}
+      />
+      {binds.error && <Alert type="error" message={binds.error} />}
+      <ListTable
+        size="small"
+        rowKey={(r) => `${r.provider}:${r.external_id}`}
+        loading={binds.loading}
+        pagination={false}
+        dataSource={binds.data?.items ?? []}
+        locale={{ emptyText: t("尚未绑定企业身份") }}
+        columns={[
+          { title: t("提供方"), dataIndex: "provider", render: (v: string) => <Typography.Text code>{v}</Typography.Text> },
+          { title: t("外部标识"), dataIndex: "external_id", render: (v: string) => <Typography.Text code>{v}</Typography.Text> },
+          {
+            title: t("操作"),
+            key: "ops",
+            render: (_: unknown, r: { provider: string; external_id: string }) =>
+              canManage ? (
+                <Button
+                  size="small"
+                  danger
+                  onClick={() =>
+                    Modal.confirm({
+                      title: t("解绑 {0}？", [r.external_id]),
+                      onOk: async () => {
+                        if (
+                          await act(
+                            () => del(`/users/${userId}/external-logins/${r.provider}/${encodeURIComponent(r.external_id)}`),
+                            t("已解绑"),
+                          )
+                        )
+                          binds.reload();
+                      },
+                    })
+                  }
+                >
+                  {t("解绑")}
+                </Button>
+              ) : null,
+          },
+        ]}
+      />
+      {canManage && (
+        <Form
+          form={form}
+          layout="inline"
+          style={{ marginTop: 8 }}
+          initialValues={{ provider: "oidc" }}
+          onFinish={async (v) => {
+            if (
+              await act(
+                () => post(`/users/${userId}/external-logins`, v),
+                t("已绑定"),
+              )
+            ) {
+              form.resetFields(["external_id"]);
+              binds.reload();
+            }
+          }}
+        >
+          <Form.Item name="provider" rules={[{ required: true }]}>
+            <Input placeholder="oidc" style={{ width: 120 }} />
+          </Form.Item>
+          <Form.Item name="external_id" rules={[{ required: true }]}>
+            <Input placeholder={t("OSS / IdP 用户 sub")} style={{ width: 240 }} />
+          </Form.Item>
+          <Button type="primary" htmlType="submit">{t("绑定")}</Button>
+        </Form>
+      )}
+    </Space>
+  );
+}
 
 function ImportModal(p: { open: boolean; onClose: () => void; onDone: () => void }) {
-  const [content, setContent] = useState("display_name,employee_no,home_org_code,email\n");
+  const [content, setContent] = useState(
+    "display_name,employee_no,home_org_code,email,external_provider,external_id\n",
+  );
   const [result, setResult] = useState<ImportResult | null>(null);
   const act = useAction();
   const run = async (dry: boolean) => {
@@ -489,15 +648,96 @@ function ImportModal(p: { open: boolean; onClose: () => void; onDone: () => void
     if (r) { setResult(r); if (!dry) p.onDone(); }
   };
   return (
-    <Modal open={p.open} title={t("批量导入用户（CSV）")} width={720} onCancel={() => { setResult(null); p.onClose(); }}
+    <Modal open={p.open} title={t("批量导入用户（CSV）")} width={780} onCancel={() => { setResult(null); p.onClose(); }}
       footer={<Space><Button onClick={() => run(true)}>{t("预览（不落库）")}</Button>
         <Button type="primary" disabled={!result?.dry_run || result.errors.length > 0} onClick={() => run(false)}>{t("确认导入")}</Button></Space>}>
+      <Alert
+        type="info"
+        showIcon
+        style={{ marginBottom: 12 }}
+        message={t("可选列 external_provider（默认 oidc）、external_id：导入时绑定集团统一身份，便于企业登录。")}
+      />
       <Input.TextArea rows={8} value={content} onChange={(e) => { setContent(e.target.value); setResult(null); }}
         style={{ fontFamily: "Consolas, monospace" }} />
       {result && (
         <Alert style={{ marginTop: 12 }} type={result.errors.length ? "warning" : "success"} showIcon
-          message={t("{0}：新建 {1}，已存在 {2}，错误 {3}；批次 {4}", [result.dry_run ? "预览" : "已导入", result.created, result.unchanged, result.errors.length, result.batch_id])}
+          message={t("{0}：新建 {1}，绑定更新 {2}，已存在 {3}，错误 {4}；批次 {5}", [
+            result.dry_run ? t("预览") : t("已导入"),
+            result.created,
+            result.updated ?? 0,
+            result.unchanged,
+            result.errors.length,
+            result.batch_id,
+          ])}
           description={result.errors.map((e) => <div key={e.line}>{t("第 {0} 行：{1}", [e.line, e.message])}</div>)} />
+      )}
+    </Modal>
+  );
+}
+
+function OrgImportModal(p: { open: boolean; onClose: () => void; onDone: () => void }) {
+  const [content, setContent] = useState("type,code,name,parent_code,default_clearance\n");
+  const [result, setResult] = useState<ImportResult | null>(null);
+  const act = useAction();
+  const run = async (dry: boolean) => {
+    const r = await act(
+      () => post<ImportResult>("/orgs/import", { format: "csv", content, dry_run: dry }),
+      dry ? undefined : t("已导入组织"),
+    );
+    if (r) {
+      setResult(r);
+      if (!dry) p.onDone();
+    }
+  };
+  return (
+    <Modal
+      open={p.open}
+      title={t("批量导入组织（CSV）")}
+      width={780}
+      onCancel={() => {
+        setResult(null);
+        p.onClose();
+      }}
+      footer={
+        <Space>
+          <Button onClick={() => run(true)}>{t("预览（不落库）")}</Button>
+          <Button type="primary" disabled={!result?.dry_run || result.errors.length > 0} onClick={() => run(false)}>
+            {t("确认导入")}
+          </Button>
+        </Space>
+      }
+    >
+      <Alert
+        type="info"
+        showIcon
+        style={{ marginBottom: 12 }}
+        message={t("在本平台创建分公司/部门/团队。type=company|department|team；parent_code 为已有或本批上级编码。")}
+      />
+      <Input.TextArea
+        rows={8}
+        value={content}
+        onChange={(e) => {
+          setContent(e.target.value);
+          setResult(null);
+        }}
+        style={{ fontFamily: "Consolas, monospace" }}
+        placeholder={"type,code,name,parent_code\ndepartment,VN01-WH,仓储部,VN01"}
+      />
+      {result && (
+        <Alert
+          style={{ marginTop: 12 }}
+          type={result.errors.length ? "warning" : "success"}
+          showIcon
+          message={t("{0}：新建 {1}，已存在 {2}，错误 {3}", [
+            result.dry_run ? t("预览") : t("已导入"),
+            result.created,
+            result.unchanged,
+            result.errors.length,
+          ])}
+          description={result.errors.map((e) => (
+            <div key={e.line}>{t("第 {0} 行：{1}", [e.line, e.message])}</div>
+          ))}
+        />
       )}
     </Modal>
   );

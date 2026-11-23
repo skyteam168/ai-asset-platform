@@ -214,6 +214,27 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/OrgUnitCreate'
+  /api/v1/orgs/import:
+    post:
+      operationId: importOrgs
+      tags:
+      - iam
+      summary: 批量导入组织（CSV：type/code/name/parent_code；本平台权威，非 IdP 同步）
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportResult'
+        default:
+          $ref: '#/components/responses/Problem'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImportRequest'
   /api/v1/orgs/{id}:
     get:
       operationId: getOrg
@@ -369,7 +390,7 @@ paths:
       operationId: importUsers
       tags:
       - iam
-      summary: 批量导入用户（支持 dry_run）
+      summary: 批量导入用户（CSV 可含 external_id 绑定 OSS/OIDC；支持 dry_run）
       responses:
         '200':
           description: OK
@@ -946,6 +967,75 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Jwk'
+  /api/v1/consumers/{id}/agent-profiles:
+    get:
+      operationId: listAgentProfiles
+      tags:
+      - iam
+      summary: 消费方 Agent Profile 列表（同 client 下拆垂直 Agent 授权）
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - items
+                - has_more
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AgentProfile'
+                  next_cursor:
+                    type:
+                    - string
+                    - 'null'
+                  has_more:
+                    type: boolean
+        default:
+          $ref: '#/components/responses/Problem'
+      parameters:
+      - $ref: '#/components/parameters/Id'
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+    post:
+      operationId: createAgentProfile
+      tags:
+      - iam
+      summary: 新建 Agent Profile
+      responses:
+        '201':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentProfile'
+        default:
+          $ref: '#/components/responses/Problem'
+      parameters:
+      - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentProfileCreate'
+  /api/v1/consumers/{id}/agent-profiles/{profile_id}:
+    delete:
+      operationId: deleteAgentProfile
+      tags:
+      - iam
+      summary: 删除 Agent Profile
+      responses:
+        '204':
+          description: OK
+        default:
+          $ref: '#/components/responses/Problem'
+      parameters:
+      - $ref: '#/components/parameters/Id'
+      - $ref: '#/components/parameters/ProfileId'
   /api/v1/consumers/{id}/bindings:
     get:
       operationId: listBindings
@@ -3808,6 +3898,12 @@ components:
       required: true
       schema:
         type: string
+    ProfileId:
+      name: profile_id
+      in: path
+      required: true
+      schema:
+        type: string
     CaseId:
       name: case_id
       in: path
@@ -5729,6 +5825,38 @@ components:
       - consumer_id
       - external_subject
       - user_id
+    AgentProfile:
+      type: object
+      properties:
+        id:
+          type: string
+          description: UUIDv7
+        consumer_id:
+          type: string
+        company_id:
+          type: string
+        name:
+          type: string
+        domain_ids:
+          type: array
+          items:
+            type: string
+      required:
+      - id
+      - consumer_id
+      - company_id
+      - name
+    AgentProfileCreate:
+      type: object
+      properties:
+        name:
+          type: string
+        domain_ids:
+          type: array
+          items:
+            type: string
+      required:
+      - name
     AssertionDebugRequest:
       type: object
       properties:

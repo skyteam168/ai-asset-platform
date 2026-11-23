@@ -432,10 +432,10 @@ MCP `tools/list` **按消费方 Grant 过滤**。发布 active 不等于工作�
 #### 做法二：同一消费方，用 Agent Profile 拆
 
 1. 适用：一个 AI 平台共用一个 `client_id`，但内有「财务 Agent / 织造 Agent」。
-2. 控制台维护不同 **Agent Profile**。
-3. Grant 的被授权方类型选 `agent_profile`，分别授财务工具 / 织造工具。
-4. 工作台调用时必须带上对应 Agent 身份（平台 Principal 含 `agent_profile_id`），否则仍可能落到「整个 consumer 的并集」或不可见。
-5. 适合平台型接入；联调阶段优先做法一更直观。
+2. 「消费方」→ 点开 → **Agent Profile** 页签：新建 `finance` / `weaving` 等名称（记下 Profile `id`）。
+3. Grant 的被授权方类型选 `agent_profile`，`grantee_id` 填 Profile id，分别授财务工具 / 织造工具（或垂直 Agent workflow）。
+4. 工作台调用时必须带上对应 Agent 身份（平台令牌 claim `agent_profile=<name>`），否则仍可能落到「整个 consumer 的并集」或不可见。
+5. 适合平台型接入；联调阶段优先做法一更直观。写操作固定流程见 [vertical-agent-workflow.md](vertical-agent-workflow.md)。
 
 #### 做法三：应用层 + 用户层收窄（OBO）
 

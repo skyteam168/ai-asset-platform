@@ -192,6 +192,97 @@ async def revoke_jwk(conn: AsyncConnection, actor: Actor, consumer_id: uuid.UUID
     await emit(conn, "jwk.revoked", c["company_id"], consumer_id, actor.user_id, {"kid": kid})
 
 
+async def list_agent_profiles(conn: AsyncConnection, actor: Actor, consumer_id: uuid.UUID) -> list[dict[str, Any]]:
+    """同一 client_id 下的 Agent Profile（architecture.md 3.2：按 agent 名拆授权）。"""
+    c = await consumer_row(conn, consumer_id)
+    actor.require(actor.manages_org(c["company_id"]) or actor.has("platform_admin"))
+    rows = (
+        await conn.execute(
+            select(t.agent_profile).where(t.agent_profile.c.consumer_id == consumer_id).order_by(t.agent_profile.c.name)
+        )
+    ).mappings().all()
+    return [
+        {
+            "id": str(r["id"]),
+            "consumer_id": str(r["consumer_id"]),
+            "company_id": str(r["company_id"]),
+            "name": r["name"],
+            "domain_ids": list(r["domain_ids"] or []),
+        }
+        for r in rows
+    ]
+
+
+async def create_agent_profile(
+    conn: AsyncConnection,
+    actor: Actor,
+    consumer_id: uuid.UUID,
+    *,
+    name: str,
+    domain_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    c = await consumer_row(conn, consumer_id)
+    actor.require(
+        actor.has("platform_admin") or actor.manages_org(c["company_id"]),
+        "只能为本公司消费方登记 Agent Profile",
+    )
+    n = (name or "").strip()
+    if not n or len(n) > 64 or not n.replace("-", "").replace("_", "").isalnum() or not n[0].isalnum():
+        raise PlatformError(
+            ErrorCode.INVALID_ARGUMENT,
+            "name 须为 1–64 位字母数字（可含 - _）且以字母数字开头",
+        )
+    exists = (
+        await conn.execute(
+            select(t.agent_profile.c.id).where(
+                and_(t.agent_profile.c.consumer_id == consumer_id, t.agent_profile.c.name == n)
+            )
+        )
+    ).first()
+    if exists:
+        raise PlatformError(ErrorCode.INVALID_ARGUMENT, f"Agent Profile {n} 已存在")
+    pid = new_id()
+    domains = list(domain_ids or [])
+    await conn.execute(
+        t.agent_profile.insert().values(
+            id=pid,
+            consumer_id=consumer_id,
+            company_id=c["company_id"],
+            name=n,
+            domain_ids=domains,
+        )
+    )
+    await emit(conn, "agent_profile.created", c["company_id"], pid, actor.user_id, {"name": n})
+    return {
+        "id": str(pid),
+        "consumer_id": str(consumer_id),
+        "company_id": str(c["company_id"]),
+        "name": n,
+        "domain_ids": domains,
+    }
+
+
+async def delete_agent_profile(
+    conn: AsyncConnection, actor: Actor, consumer_id: uuid.UUID, profile_id: uuid.UUID
+) -> None:
+    c = await consumer_row(conn, consumer_id)
+    actor.require(
+        actor.has("platform_admin") or actor.manages_org(c["company_id"]),
+        "只能删除本公司消费方的 Agent Profile",
+    )
+    row = (
+        await conn.execute(
+            select(t.agent_profile).where(
+                and_(t.agent_profile.c.id == profile_id, t.agent_profile.c.consumer_id == consumer_id)
+            )
+        )
+    ).mappings().first()
+    if row is None:
+        raise PlatformError(ErrorCode.NOT_FOUND, "Agent Profile 不存在")
+    await conn.execute(t.agent_profile.delete().where(t.agent_profile.c.id == profile_id))
+    await emit(conn, "agent_profile.deleted", c["company_id"], profile_id, actor.user_id, {"name": row["name"]})
+
+
 async def create_binding(
     conn: AsyncConnection,
     actor: Actor,

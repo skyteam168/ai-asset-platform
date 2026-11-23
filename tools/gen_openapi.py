@@ -117,6 +117,7 @@ COMMON_COMPONENTS: dict[str, Any] = {
     },
     "parameters": {
         "Id": {"name": "id", "in": "path", "required": True, "schema": S},
+        "ProfileId": {"name": "profile_id", "in": "path", "required": True, "schema": S},
         "CaseId": {"name": "case_id", "in": "path", "required": True, "schema": S},
         "Provider": {"name": "provider", "in": "path", "required": True, "schema": S},
         "ExternalId": {"name": "external_id", "in": "path", "required": True, "schema": S},
@@ -828,6 +829,20 @@ def control_plane() -> dict[str, Any]:
             "UserBinding": o(
                 {"id": ID, "consumer_id": S, "external_subject": S, "user_id": S, "expires_at": DT},
                 ["consumer_id", "external_subject", "user_id"],
+            ),
+            "AgentProfile": o(
+                {
+                    "id": ID,
+                    "consumer_id": S,
+                    "company_id": S,
+                    "name": S,
+                    "domain_ids": {"type": "array", "items": S},
+                },
+                ["id", "consumer_id", "company_id", "name"],
+            ),
+            "AgentProfileCreate": o(
+                {"name": S, "domain_ids": {"type": "array", "items": S}},
+                ["name"],
             ),
             "AssertionDebugRequest": o({"consumer_id": S, "assertion": S}, ["consumer_id", "assertion"]),
             "AssertionDebugResult": o(
@@ -1615,6 +1630,15 @@ def control_plane() -> dict[str, Any]:
                 "createOrg", "iam", "新建组织节点", req=ref("OrgUnitCreate"), res=ref("OrgUnit"), code="201", idem=True
             ),
         },
+        f"{A}/orgs/import": {
+            "post": op(
+                "importOrgs",
+                "iam",
+                "批量导入组织（CSV：type/code/name/parent_code；本平台权威，非 IdP 同步）",
+                req=ref("ImportRequest"),
+                res=ref("ImportResult"),
+            )
+        },
         f"{A}/orgs/{{id}}": {
             "get": op("getOrg", "iam", "组织详情", res=ref("OrgUnit"), params=["Id"]),
             "patch": op("updateOrg", "iam", "修改组织", req=ref("OrgUnitCreate"), res=ref("OrgUnit"), params=["Id"]),
@@ -1640,7 +1664,11 @@ def control_plane() -> dict[str, Any]:
         },
         f"{A}/users/import": {
             "post": op(
-                "importUsers", "iam", "批量导入用户（支持 dry_run）", req=ref("ImportRequest"), res=ref("ImportResult")
+                "importUsers",
+                "iam",
+                "批量导入用户（CSV 可含 external_id 绑定 OSS/OIDC；支持 dry_run）",
+                req=ref("ImportRequest"),
+                res=ref("ImportResult"),
             )
         },
         f"{A}/users/{{id}}": {
@@ -1827,6 +1855,33 @@ def control_plane() -> dict[str, Any]:
                 res=ref("Jwk"),
                 code="201",
                 params=["Id"],
+            )
+        },
+        f"{A}/consumers/{{id}}/agent-profiles": {
+            "get": op(
+                "listAgentProfiles",
+                "iam",
+                "消费方 Agent Profile 列表（同 client 下拆垂直 Agent 授权）",
+                res=page("AgentProfile"),
+                params=["Id", *LIST],
+            ),
+            "post": op(
+                "createAgentProfile",
+                "iam",
+                "新建 Agent Profile",
+                req=ref("AgentProfileCreate"),
+                res=ref("AgentProfile"),
+                code="201",
+                params=["Id"],
+            ),
+        },
+        f"{A}/consumers/{{id}}/agent-profiles/{{profile_id}}": {
+            "delete": op(
+                "deleteAgentProfile",
+                "iam",
+                "删除 Agent Profile",
+                code="204",
+                params=["Id", "ProfileId"],
             )
         },
         f"{A}/consumers/{{id}}/bindings": {

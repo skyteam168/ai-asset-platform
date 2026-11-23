@@ -155,7 +155,29 @@ function NewAsset(p: { open: boolean; onClose: () => void; onDone: () => void })
         onFinish={async (v) => { if (await act(() => post("/assets", v), t("已创建"))) { p.onClose(); p.onDone(); } }}>
         <Form.Item name="name" label={t("名称")} rules={[{ required: true, min: 3 }]}><Input placeholder="mes.work_orders" /></Form.Item>
         <Form.Item name="type" label={t("类型")}>
-          <Select options={["tool", "skill", "workflow", "bundle", "prompt", "model_profile", "connector_package"].map((x) => ({ value: x, label: x }))} />
+          <Select
+            options={[
+              { value: "tool", label: t("Tool（单步能力）") },
+              { value: "skill", label: t("Skill（引导模型）") },
+              { value: "workflow", label: t("垂直 Agent / Workflow（固定流程）") },
+              { value: "bundle", label: "bundle" },
+              { value: "prompt", label: "prompt" },
+              { value: "model_profile", label: "model_profile" },
+              { value: "connector_package", label: "connector_package" },
+            ]}
+          />
+        </Form.Item>
+        <Form.Item noStyle shouldUpdate={(a, b) => a.type !== b.type}>
+          {({ getFieldValue }) =>
+            getFieldValue("type") === "workflow" ? (
+              <Alert
+                type="info"
+                showIcon
+                style={{ marginBottom: 12 }}
+                message={t("垂直 Agent = 资产类型 workflow：步骤由引擎强制执行，适合写操作与必须审批的固定流程。")}
+              />
+            ) : null
+          }
         </Form.Item>
         <Form.Item name="owner_org_id" label={t("归属组织")} rules={[{ required: true }]}>
           <Select options={list.filter((o) => o.type !== "group").map((o) => ({ value: o.id, label: `${o.code} · ${o.name}` }))} />
@@ -245,14 +267,41 @@ export const SPEC_TEMPLATES: Record<string, { schema: string; spec: unknown }> =
   workflow: {
     schema: "workflow-dsl",
     spec: {
-      name: "po_review", capability_id: "agent.finance.po_review", version: "1.0.0",
-      description: t("采购单审核：读取采购单，高风险时转人工审批。"),
-      input_schema: { type: "object", properties: { po: { type: "string" } }, required: ["po"] },
-      budget: { max_steps: 30, max_llm_calls: 3, timeout_s: 600 },
+      name: "write_with_approval",
+      capability_id: "agent.ops.write_with_approval",
+      version: "1.0.0",
+      description: t("垂直 Agent 写流程模板：读 → 人工审批 → 写（写节点须有补偿或不可逆声明）。请把 tool ref 换成已发布版本。"),
+      input_schema: {
+        type: "object",
+        properties: { order_id: { type: "string" }, payload: { type: "object" } },
+        required: ["order_id"],
+      },
+      budget: { max_steps: 40, max_llm_calls: 2, timeout_s: 900 },
       nodes: [
-        { id: "n1", type: "tool", ref: "finance.erp.get_po@1.0.0", args: { po: "$input.po" }, next: "n2" },
-        { id: "n2", type: "human_task", kind: "approve", assignee: "role:business_owner@VN01", summary: t("采购单需要业务负责人审批"), next: "n3" },
-        { id: "n3", type: "end", output: { po: "$n1.po_no" } },
+        {
+          id: "load",
+          type: "tool",
+          ref: "finance.erp.get_po@1.0.0",
+          args: { po: "$input.order_id" },
+          next: "approve",
+        },
+        {
+          id: "approve",
+          type: "human_task",
+          kind: "approve",
+          assignee: "role:business_owner@VN01",
+          summary: t("写操作前须业务负责人审批"),
+          next: "write",
+        },
+        {
+          id: "write",
+          type: "tool",
+          ref: "finance.erp.update_po@1.0.0",
+          args: { po: "$input.order_id", body: "$input.payload" },
+          compensation_ref: "finance.erp.revert_po@1.0.0",
+          next: "done",
+        },
+        { id: "done", type: "end", output: { order_id: "$input.order_id", approved: true } },
       ],
     },
   },
@@ -274,6 +323,10 @@ function NewVersion(p: { asset: Asset; open: boolean; onClose: () => void; onDon
       {(p.asset.type === "tool" || p.asset.type === "workflow") && (
         <Alert type="info" showIcon style={{ marginBottom: 12 }}
           message={t("发布（灰度 / 全量）时出口 exposure 包含 mcp，即自动经数据面 /mcp 暴露为 MCP 工具，无需额外配置。")} />
+      )}
+      {p.asset.type === "workflow" && (
+        <Alert type="warning" showIcon style={{ marginBottom: 12 }}
+          message={t("写操作垂直 Agent：写 Tool 须 risk_level=write、confirm_policy 与补偿；DSL 写节点须 compensation_ref 或 irreversible，且路径上须有 human_task。")} />
       )}
       {p.asset.type === "skill" && (
         <Alert type="info" showIcon style={{ marginBottom: 12 }}

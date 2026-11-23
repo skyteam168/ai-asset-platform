@@ -47,3 +47,9 @@
 1. `POST /api/v1/auth/oidc/start` → `authorization_url` + PKCE `code_verifier`（浏览器 sessionStorage）。
 2. IdP 回跳控制台 `/login?code=&state=`。
 3. `POST /api/v1/auth/oidc/callback` 提交 `code` + `code_verifier`（服务端换 `id_token` 并 JWKS 校验），或直接提交已拿到的 `id_token`。
+
+## 与「组织 / 部门」的边界
+
+- **部门、分公司**：在控制台「组织与用户」**手动新建**或 **CSV 导入组织**（`POST /orgs/import`）。这是本平台权威数据，**不是**从集团 OSS 同步组织树。
+- **用户对接 OSS**：CSV 导入用户时带 `external_provider` + `external_id`（通常为 OIDC `sub`），或在用户抽屉「企业身份绑定」中手工绑定；之后可用「企业登录」。
+- **禁止**：把 IdP 的部门/角色 claim 写入本平台授权。

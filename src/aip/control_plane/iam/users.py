@@ -13,6 +13,7 @@ import pyotp
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from aip.control_plane.iam import external_login as ext_login
 from aip.control_plane.iam import tables as t
 from aip.control_plane.iam.authz import GLOBAL_ROLES, Actor, RoleGrant
 from aip.control_plane.iam.events import emit
@@ -341,13 +342,19 @@ class ImportResult:
     created: int
     unchanged: int
     errors: list[dict[str, Any]]
+    updated: int = 0
 
 
 async def import_users_csv(conn: AsyncConnection, actor: Actor, content: str, dry_run: bool) -> ImportResult:
-    """CSV 列：display_name, employee_no, home_org_code, email。导入是推送：已存在的 employee_no 视为 unchanged。"""
+    """CSV 导入用户（推送模型）。
+
+    必填列：display_name, employee_no, home_org_code
+    可选：email, external_provider（默认 oidc）, external_id（集团 OSS / IdP 主体，写入 external_login）
+    已存在的 employee_no：不计新建；若带 external_id 则尝试绑定（计入 updated）。
+    """
     batch = new_id()
     reader = csv.DictReader(io.StringIO(content))
-    created = unchanged = 0
+    created = unchanged = updated = 0
     errors: list[dict[str, Any]] = []
     org_ids = {r.code: r.id for r in (await conn.execute(select(t.org_unit.c.code, t.org_unit.c.id))).all()}
     for line, row in enumerate(reader, start=2):
@@ -363,12 +370,25 @@ async def import_users_csv(conn: AsyncConnection, actor: Actor, content: str, dr
         if org_id is None or not actor.manages_org(org_id):
             errors.append({"line": line, "message": f"组织 {code} 不存在或不在管理范围内"})
             continue
-        if (await conn.execute(select(t.iam_user.c.id).where(t.iam_user.c.employee_no == emp))).first():
-            unchanged += 1
+        provider = ((row.get("external_provider") or "oidc").strip() or "oidc").lower()
+        external_id = (row.get("external_id") or "").strip()
+        existing = (
+            await conn.execute(select(t.iam_user.c.id).where(t.iam_user.c.employee_no == emp))
+        ).first()
+        if existing is not None:
+            uid = uuid.UUID(str(existing[0]))
+            if external_id and not dry_run:
+                try:
+                    await ext_login.bind(conn, actor, user_id=uid, provider=provider, external_id=external_id)
+                    updated += 1
+                except PlatformError as e:
+                    errors.append({"line": line, "message": e.detail or str(e.code)})
+            else:
+                unchanged += 1
             continue
         created += 1
         if not dry_run:
-            await create_user(
+            created_u = await create_user(
                 conn,
                 actor,
                 display_name=name,
@@ -377,7 +397,14 @@ async def import_users_csv(conn: AsyncConnection, actor: Actor, content: str, dr
                 email=(row.get("email") or None),
                 import_batch_id=batch,
             )
-    return ImportResult(batch, dry_run, created, unchanged, errors)
+            if external_id:
+                try:
+                    await ext_login.bind(
+                        conn, actor, user_id=created_u.id, provider=provider, external_id=external_id
+                    )
+                except PlatformError as e:
+                    errors.append({"line": line, "message": f"用户已建但绑定失败：{e.detail or e.code}"})
+    return ImportResult(batch, dry_run, created, unchanged, errors, updated=updated)
 
 
 def is_global_role(role: str) -> bool:

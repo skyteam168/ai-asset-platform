@@ -184,6 +184,11 @@ class BindingIn(BaseModel):
     user_id: uuid.UUID
 
 
+class AgentProfileIn(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    domain_ids: list[str] = Field(default_factory=list)
+
+
 class DebugIn(BaseModel):
     consumer_id: uuid.UUID
     assertion: str
@@ -324,6 +329,20 @@ def router() -> APIRouter:
             )
         return out.OrgUnit.model_validate(o.as_dict())
 
+    @r.post(f"{V}/orgs/import", tags=["iam"], operation_id="importOrgs", response_model=out.ImportResult)
+    async def import_orgs(body: ImportIn, actor: ActorDep, db: DbDep) -> out.ImportResult:
+        """CSV 导入分公司/部门/团队（本平台权威；非外部 IdP 组织同步）。"""
+        async with db.tx(actor.db_scope()) as conn:
+            res = await orgs.import_orgs_csv(conn, actor, body.content, body.dry_run)
+        return out.ImportResult(
+            batch_id=str(res.batch_id),
+            dry_run=res.dry_run,
+            created=res.created,
+            updated=0,
+            unchanged=res.unchanged,
+            errors=[out.ImportErrorItem.model_validate(e) for e in res.errors],
+        )
+
     @r.get(f"{V}/orgs/{{id}}", tags=["iam"], operation_id="getOrg", response_model=out.OrgUnit)
     async def get_org(id: uuid.UUID, actor: ActorDep, db: DbDep) -> out.OrgUnit:
         async with db.tx(actor.db_scope()) as conn:
@@ -374,7 +393,7 @@ def router() -> APIRouter:
             batch_id=str(res.batch_id),
             dry_run=res.dry_run,
             created=res.created,
-            updated=0,
+            updated=res.updated,
             unchanged=res.unchanged,
             errors=[out.ImportErrorItem.model_validate(e) for e in res.errors],
         )
@@ -681,6 +700,48 @@ def router() -> APIRouter:
         async with db.tx(actor.db_scope()) as conn:
             await consumers.add_jwk(conn, actor, id, jwk)
         return jwk
+
+    @r.get(
+        f"{V}/consumers/{{id}}/agent-profiles",
+        tags=["iam"],
+        operation_id="listAgentProfiles",
+        response_model=Page[out.AgentProfile],
+    )
+    async def list_agent_profiles(id: uuid.UUID, actor: ActorDep, db: DbDep) -> Page[out.AgentProfile]:
+        async with db.tx(actor.db_scope()) as conn:
+            items = [
+                out.AgentProfile.model_validate(x) for x in await consumers.list_agent_profiles(conn, actor, id)
+            ]
+        return Page(items=items)
+
+    @r.post(
+        f"{V}/consumers/{{id}}/agent-profiles",
+        tags=["iam"],
+        operation_id="createAgentProfile",
+        status_code=201,
+        response_model=out.AgentProfile,
+    )
+    async def create_agent_profile(
+        id: uuid.UUID, body: AgentProfileIn, actor: ActorDep, db: DbDep
+    ) -> out.AgentProfile:
+        async with db.tx(actor.db_scope()) as conn:
+            row = await consumers.create_agent_profile(
+                conn, actor, id, name=body.name, domain_ids=body.domain_ids
+            )
+        return out.AgentProfile.model_validate(row)
+
+    @r.delete(
+        f"{V}/consumers/{{id}}/agent-profiles/{{profile_id}}",
+        tags=["iam"],
+        operation_id="deleteAgentProfile",
+        status_code=204,
+    )
+    async def delete_agent_profile(
+        id: uuid.UUID, profile_id: uuid.UUID, actor: ActorDep, db: DbDep
+    ) -> Response:
+        async with db.tx(actor.db_scope()) as conn:
+            await consumers.delete_agent_profile(conn, actor, id, profile_id)
+        return Response(status_code=204)
 
     @r.get(
         f"{V}/consumers/{{id}}/bindings",

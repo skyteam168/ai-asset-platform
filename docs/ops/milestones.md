@@ -1347,6 +1347,7 @@ isk/schemas.py、webhook/schemas.py、skill/schemas.py |
 | 服务 jwt 测例 | 通过 | `tests/test_h44_service_auth.py`（既有） |
 | P8 OIDC/WebAuthn 非 stub | 通过 | `test_p8_webauthn_*`；`test_g31_oidc_jwks`；[oidc-staging.md](oidc-staging.md)；控制台企业登录 + 真密钥登记 |
 | P9 WORM Object Lock 头 | 通过 | `test_p9_worm_object_lock`；`worm_object_lock_check.py`；[audit-worm.md](audit-worm.md) |
+| 组织手动建部门 + CSV 导入；用户 OSS external_id 绑定 | 通过 | `test_org_oss_import`；控制台「新建部门 / 导入组织 / 导入用户（含 OSS 绑定）/ 企业身份绑定」；**不**从 IdP 同步部门角色 |
 | SMTP 真发 | 阻塞·部署后填 | **缺**公司 SMTP；见 task.md P6 |
 | 飞书 / OTel / 真 LLM | 本波暂缓 | P7/P10/P11；不挡上线 |
 | CNPG/双机房/清单全勾 | 本波不做 | 业务确认延后 |
@@ -1750,4 +1751,18 @@ isk/schemas.py、webhook/schemas.py、skill/schemas.py |
 | --- | --- |
 | 模块 | `skill/generate.py`；不落库，须人工改后再保存并走门禁 |
 | 不在本片 | 真模型联调；自动落库；脚本型 Skill |
+
+### H59 垂直 Agent（Workflow）运维补齐 — 2026-11-19
+
+| 验收项 | 结果 | 证据 |
+| --- | --- | --- |
+| Agent Profile CRUD（list/create/delete） | 通过 | `consumers.py`；`GET/POST/DELETE …/agent-profiles`；`test_agent_profile_api.py` |
+| 控制台：消费方「Agent Profile」页签；资产类型引导 + 写流程 DSL 模板 | 通过 | `Consumers.tsx`；`Assets.tsx`；en/vi/km |
+| 操作说明 | 通过 | `docs/ops/vertical-agent-workflow.md`；runbook 做法二链接 |
+| OpenAPI | 通过 | `AgentProfile` / `AgentProfileCreate`；`list/create/deleteAgentProfile` |
+
+| 部分 | 内容 |
+| --- | --- |
+| 引擎（已有，本片不重复造） | M5 workflow step journal、human_task、写确认、Saga 补偿、Grant `agent_profile` |
+| 不在本片 | 可视化流程图编辑器；schedule/event 触发器；LLM 自动改写成固定流程 |
 

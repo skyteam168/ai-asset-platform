@@ -139,6 +139,16 @@ class Consumer(BaseModel):
     quota: dict[str, Any] = Field(default_factory=dict)
 
 
+class AgentProfile(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    consumer_id: str
+    company_id: str
+    name: str
+    domain_ids: list[str] = Field(default_factory=list)
+
+
 class CredentialIssued(BaseModel):
     id: str
     kind: str
