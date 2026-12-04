@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from aip.control_plane.conn import service as conn_svc
 from aip.control_plane.iam.authz import Actor
+from aip.control_plane.importer import har as har_mod
 from aip.control_plane.importer import openapi as oa
 from aip.control_plane.importer import postman as pm
 from aip.control_plane.importer.draft import build_drafts
@@ -33,6 +34,20 @@ def _validate_names(connector_name: str, domain: str, system: str) -> None:
         raise PlatformError(ErrorCode.INVALID_ARGUMENT, "connector_name 须为小写标识（3–64）")
     if not _SEG.match(domain) or not _SEG.match(system):
         raise PlatformError(ErrorCode.INVALID_ARGUMENT, "domain / system 须为小写标识段")
+
+
+def _filter_operations(
+    operations: list[dict[str, Any]], include_operations: list[str] | None
+) -> list[dict[str, Any]]:
+    if not include_operations:
+        return operations
+    wanted = {x.strip() for x in include_operations if x and x.strip()}
+    if not wanted:
+        return operations
+    filtered = [op for op in operations if op.get("operation") in wanted]
+    if not filtered:
+        raise PlatformError(ErrorCode.INVALID_ARGUMENT, "include_operations 未匹配任何候选 operation")
+    return filtered
 
 
 async def _persist_drafts(
@@ -149,6 +164,7 @@ async def import_openapi(
     owner_org_id: uuid.UUID | None = None,
     enrich_descriptions: bool = False,
     model_profile: str | None = None,
+    include_operations: list[str] | None = None,
     llm: Any = None,
 ) -> dict[str, Any]:
     """解析 OpenAPI，生成声明式 config 与 Tool Spec；可选写入 connector_instance + draft 资产版本。"""
@@ -156,6 +172,7 @@ async def import_openapi(
     _validate_names(connector_name, domain, system)
     doc = oa.load_document(document)
     operations, warnings = oa.parse_operations(doc)
+    operations = _filter_operations(operations, include_operations)
     connector_config, tools = build_drafts(
         doc, operations, connector_name=connector_name, domain=domain, system=system
     )
@@ -203,6 +220,7 @@ async def import_postman(
     owner_org_id: uuid.UUID | None = None,
     enrich_descriptions: bool = False,
     model_profile: str | None = None,
+    include_operations: list[str] | None = None,
     llm: Any = None,
 ) -> dict[str, Any]:
     """解析 Postman Collection，生成声明式 config 与 Tool Spec；可选落库。"""
@@ -210,6 +228,7 @@ async def import_postman(
     _validate_names(connector_name, domain, system)
     doc = pm.load_collection(document)
     operations, warnings = pm.parse_operations(doc)
+    operations = _filter_operations(operations, include_operations)
     connector_config, tools = build_drafts(
         {}, operations, connector_name=connector_name, domain=domain, system=system
     )
@@ -242,3 +261,59 @@ async def import_postman(
             )
         )
     return out
+
+async def import_har(
+    conn: AsyncConnection,
+    actor: Actor,
+    *,
+    document: str,
+    connector_name: str,
+    domain: str = "imported",
+    system: str = "imported",
+    persist: bool = False,
+    connection_id: uuid.UUID | None = None,
+    owner_org_id: uuid.UUID | None = None,
+    enrich_descriptions: bool = False,
+    model_profile: str | None = None,
+    include_operations: list[str] | None = None,
+    llm: Any = None,
+) -> dict[str, Any]:
+    """解析浏览器 HAR（XHR/fetch JSON），生成草稿；推荐先预览点测再 include_operations 落库。"""
+    _require_dev(actor)
+    _validate_names(connector_name, domain, system)
+    doc = har_mod.load_har(document)
+    operations, warnings = har_mod.parse_operations(doc)
+    operations = _filter_operations(operations, include_operations)
+    connector_config, tools = build_drafts(
+        {}, operations, connector_name=connector_name, domain=domain, system=system
+    )
+    tools, warnings = await _maybe_enrich(
+        conn,
+        actor,
+        tools=tools,
+        warnings=warnings,
+        enrich_descriptions=enrich_descriptions,
+        model_profile=model_profile,
+        connection_id=connection_id,
+        owner_org_id=owner_org_id,
+        llm=llm,
+    )
+    out: dict[str, Any] = {
+        "connector_config": connector_config,
+        "tools": tools,
+        "warnings": warnings,
+    }
+    if persist:
+        out.update(
+            await _persist_drafts(
+                conn,
+                actor,
+                connector_name=connector_name,
+                connector_config=connector_config,
+                tools=tools,
+                connection_id=connection_id,
+                owner_org_id=owner_org_id,
+            )
+        )
+    return out
+

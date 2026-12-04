@@ -8,7 +8,7 @@ import { useAction } from "../hooks";
 import type { Connection, ImporterResult } from "../types";
 import { t } from "../i18n";
 
-type Format = "openapi" | "postman";
+type Format = "openapi" | "postman" | "har";
 
 interface Draft {
   capability_id: string;
@@ -30,8 +30,9 @@ interface TryResult {
   next_cursor?: string | null;
 }
 
-/** 猜文档格式：Postman Collection 有 info._postman_id 或 schema 指向 getpostman。 */
+/** 猜文档格式：HAR / Postman / OpenAPI。 */
 export function guessFormat(text: string): Format {
+  if (/"log"\s*:\s*\{/.test(text) && /"entries"\s*:/.test(text)) return "har";
   return /"_postman_id"|schema\.getpostman\.com/.test(text) ? "postman" : "openapi";
 }
 
@@ -63,6 +64,7 @@ export function ApiImportDrawer(p: {
   const [tryParams, setTryParams] = useState("{}");
   const [tryOut, setTryOut] = useState<TryResult | null>(null);
   const [allowWrite, setAllowWrite] = useState(false);
+  const [selectedOps, setSelectedOps] = useState<string[]>([]);
   const [genBusy, setGenBusy] = useState(false);
   const [genDesc, setGenDesc] = useState("");
   const [genExtras, setGenExtras] = useState<string[]>([]);
@@ -85,16 +87,30 @@ export function ApiImportDrawer(p: {
       form.setFields([{ name: "connection_id", errors: [t("落库前须选择系统连接")] }]);
       return;
     }
+    if (persist && selectedOps.length === 0) {
+      Modal.error({ title: t("请至少勾选一个候选接口再落库") });
+      return;
+    }
     const body = {
       document: v.document, connector_name: v.connector_name, domain: v.domain, system: v.system, persist,
       connection_id: persist ? v.connection_id : null, owner_org_id: persist ? v.owner_org_id ?? null : null,
       enrich_descriptions: Boolean(v.enrich_descriptions), model_profile: v.enrich_descriptions ? v.model_profile : null,
+      include_operations: persist ? selectedOps : null,
     };
     setBusy(true);
     const r = await act(() => post<ImporterResult>(`/importer/${v.format}`, body), persist ? t("已落库为草稿") : undefined);
     setBusy(false);
     if (!r) return;
-    if (persist) { setResult(r); p.onDone(); } else { setPreview(r); setTryOut(null); }
+    if (persist) { setResult(r); p.onDone(); }
+    else {
+      setPreview(r);
+      setTryOut(null);
+      setSelectedOps(
+        (r.tools ?? [])
+          .map((x) => (x as unknown as Draft).connector_ref?.operation)
+          .filter((op): op is string => Boolean(op)),
+      );
+    }
   };
 
   const runTry = async (operation: string) => {
@@ -126,6 +142,7 @@ export function ApiImportDrawer(p: {
 
   const close = () => {
     setPreview(null); setResult(null); setTryOut(null); setTryOp(null); setTryParams("{}"); setAllowWrite(false);
+    setSelectedOps([]);
     setGenDesc(""); setGenExtras([]); setGenWarn([]);
     p.onClose();
   };
@@ -180,7 +197,14 @@ export function ApiImportDrawer(p: {
         }}>
         <Space style={{ display: "flex" }} align="start" wrap>
           <Form.Item name="format" label={t("格式")}>
-            <Radio.Group optionType="button" options={[{ value: "openapi", label: t("OpenAPI / Swagger") }, { value: "postman", label: "Postman v2.x" }]} />
+            <Radio.Group
+              optionType="button"
+              options={[
+                { value: "openapi", label: t("OpenAPI / Swagger") },
+                { value: "postman", label: "Postman v2.x" },
+                { value: "har", label: t("浏览器 HAR") },
+              ]}
+            />
           </Form.Item>
           <Form.Item name="connector_name" label={t("Connector 名称")} style={{ width: 220 }}
             rules={[{ required: true, pattern: /^[a-z][a-z0-9_]{2,63}$/, message: t("小写字母开头，仅含 a-z / 0-9 / _") }]}>
@@ -251,18 +275,18 @@ export function ApiImportDrawer(p: {
 
         <Form.Item name="document" label={t("文档（JSON 或 YAML）")} rules={[{ required: true }]}
           extra={(
-            <Upload accept=".json,.yaml,.yml" showUploadList={false}
+            <Upload accept=".json,.yaml,.yml,.har" showUploadList={false}
               beforeUpload={async (file) => {
                 const text = await file.text();
                 form.setFieldsValue({ document: text, format: guessFormat(text) });
-                setPreview(null);
+                setPreview(null); setSelectedOps([]);
                 return false;
               }}>
               <Button size="small" style={{ marginTop: 8 }}>{t("从文件读取")}</Button>
             </Upload>
           )}>
           <Input.TextArea rows={p.embedded ? 12 : 8} spellCheck={false} style={{ fontFamily: "Consolas, monospace", fontSize: 12 }}
-            placeholder={t("粘贴 OpenAPI 3.x、Swagger 2.0 或 Postman Collection v2.x 文档")} />
+            placeholder={t("粘贴 OpenAPI / Postman / 浏览器导出的 HAR（含 XHR）")} />
         </Form.Item>
         <Button type="primary" loading={busy && !preview} onClick={() => run(false)}>{t("预览草稿")}</Button>
 
@@ -273,7 +297,18 @@ export function ApiImportDrawer(p: {
                 description={preview.warnings.map((w) => <div key={w}>· {w}</div>)} />
             )}
             <Typography.Title level={5}>{t("预览草稿")}</Typography.Title>
+            <Alert type="info" showIcon style={{ marginBottom: 12 }}
+              message={t("勾选要通过点测、可作为 Tool 暴露的接口；落库时只写入勾选项。")} />
+            <Space style={{ marginBottom: 8 }}>
+              <Button size="small" onClick={() => setSelectedOps(tools.map((d) => d.connector_ref.operation))}>{t("全选")}</Button>
+              <Button size="small" onClick={() => setSelectedOps([])}>{t("全不选")}</Button>
+              <Typography.Text type="secondary">{t("已选 {0} / {1}", [selectedOps.length, tools.length])}</Typography.Text>
+            </Space>
             <ListTable<Draft> rowKey="capability_id" size="small" pagination={false} dataSource={tools}
+              rowSelection={{
+                selectedRowKeys: tools.filter((d) => selectedOps.includes(d.connector_ref.operation)).map((d) => d.capability_id),
+                onChange: (_keys, rows) => setSelectedOps(rows.map((d) => d.connector_ref.operation)),
+              }}
               expandable={{ expandedRowRender: (d) => <JsonView value={d} /> }}
               columns={[
                 { title: "capability_id", dataIndex: "capability_id", render: (v: string) => <Typography.Text code>{v}</Typography.Text> },
@@ -288,7 +323,7 @@ export function ApiImportDrawer(p: {
                 },
               ]} />
             <Typography.Paragraph type="secondary" style={{ marginTop: 8 }}>
-              {t("将生成 {0} 个 Tool 草稿（版本 0.1.0，draft）与 1 个声明式 Connector 实例", [tools.length])}
+              {t("将生成 {0} 个 Tool 草稿（版本 0.1.0，draft）与 1 个声明式 Connector 实例", [selectedOps.length || tools.length])}
             </Typography.Paragraph>
             <details style={{ marginBottom: 12 }}>
               <summary>{t("Connector 配置")}</summary>
@@ -366,7 +401,7 @@ export function ApiImportDrawer(p: {
 
   if (p.embedded) return body;
   return (
-    <Drawer open={p.open} width={980} title={t("API 导入：OpenAPI / Swagger / Postman → 声明式 Connector 与 Tool 草稿")} onClose={close} destroyOnClose>
+    <Drawer open={p.open} width={980} title={t("API 导入：OpenAPI / Postman / HAR → 声明式 Connector 与 Tool 草稿")} onClose={close} destroyOnClose>
       {body}
     </Drawer>
   );

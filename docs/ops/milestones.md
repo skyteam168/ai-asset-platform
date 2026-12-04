@@ -1766,3 +1766,16 @@ isk/schemas.py、webhook/schemas.py、skill/schemas.py |
 | 引擎（已有，本片不重复造） | M5 workflow step journal、human_task、写确认、Saga 补偿、Grant `agent_profile` |
 | 不在本片 | 可视化流程图编辑器；schedule/event 触发器；LLM 自动改写成固定流程 |
 
+### H60 HAR 导入勾选落库 + Workflow 只读流程图 — 2026-11-23
+
+| 验收项 | 结果 | 证据 |
+| --- | --- | --- |
+| HAR → 候选 operation（跳过静态资源） | 通过 | `importer/har.py`；`tests/test_har_importer.py`；`tests/contracts/sample-api.har.json` |
+| `POST /importer/har`；`include_operations` 勾选过滤 | 通过 | `import_har`；OpenAPI `importHar`；ApiImport 勾选列 |
+| Workflow 只读流程图预览 | 通过 | `@xyflow/react`；`WorkflowFlowPreview`；资产版本「流程图」页签 |
+| i18n | 通过 | en / vi / km |
+
+| 部分 | 内容 |
+| --- | --- |
+| 不做 | 浏览器代登爬全站；拖拽编辑画布（仍须 ADR）；换 Temporal/n8n 引擎 |
+

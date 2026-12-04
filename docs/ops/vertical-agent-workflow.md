@@ -30,7 +30,7 @@
 
 ## 明确未做（不挡试点）
 
-- 可视化流程图编辑器（架构定为 JSON/YAML DSL）  
+- 拖拽编辑画布（控制台已有 **只读流程图** 预览；可编辑须另开 ADR）  
 - `trigger: schedule|event` 调度器（当前由 API/MCP 触发）  
 - 把自由 LLM Agent「自动改写成」固定流程  
 

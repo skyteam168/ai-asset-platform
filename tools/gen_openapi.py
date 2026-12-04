@@ -1259,6 +1259,11 @@ def control_plane() -> dict[str, Any]:
                         "type": ["string", "null"],
                         "description": "enrich_descriptions=true 时必填，name@semver",
                     },
+                    "include_operations": {
+                        "type": ["array", "null"],
+                        "items": S,
+                        "description": "仅导入勾选的 operation 名；空或省略表示全部",
+                    },
                 },
                 ["document", "connector_name"],
             ),
@@ -2702,6 +2707,15 @@ def control_plane() -> dict[str, Any]:
                 "importPostman",
                 "importer",
                 "从 Postman Collection v2.x 生成声明式 Connector 与 Tool 草稿（可选落库）",
+                req=ref("ImporterRequest"),
+                res=ref("ImporterResult"),
+            )
+        },
+        f"{A}/importer/har": {
+            "post": op(
+                "importHar",
+                "importer",
+                "从浏览器 HAR（XHR/fetch JSON）生成声明式 Connector 与 Tool 草稿；推荐勾选 include_operations 后落库",
                 req=ref("ImporterRequest"),
                 res=ref("ImporterResult"),
             )

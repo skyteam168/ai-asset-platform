@@ -3277,6 +3277,27 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ImporterRequest'
+  /api/v1/importer/har:
+    post:
+      operationId: importHar
+      tags:
+      - importer
+      summary: 从浏览器 HAR（XHR/fetch JSON）生成声明式 Connector 与 Tool 草稿；推荐勾选 include_operations 后落库
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImporterResult'
+        default:
+          $ref: '#/components/responses/Problem'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImporterRequest'
   /api/v1/importer/try-operation:
     post:
       operationId: tryImporterOperation
@@ -6875,6 +6896,13 @@ components:
           - string
           - 'null'
           description: enrich_descriptions=true 时必填，name@semver
+        include_operations:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+          description: 仅导入勾选的 operation 名；空或省略表示全部
       required:
       - document
       - connector_name

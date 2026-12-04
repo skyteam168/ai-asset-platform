@@ -1,0 +1,60 @@
+{
+  "log": {
+    "version": "1.2",
+    "creator": { "name": "aip-test", "version": "1.0" },
+    "entries": [
+      {
+        "_resourceType": "xhr",
+        "request": {
+          "method": "GET",
+          "url": "https://mes.example.internal/api/v2/workorders?plant=VN01&status=open",
+          "queryString": [
+            { "name": "plant", "value": "VN01" },
+            { "name": "status", "value": "open" }
+          ],
+          "headers": []
+        },
+        "response": {
+          "status": 200,
+          "content": {
+            "mimeType": "application/json",
+            "text": "{\"code\":0,\"data\":{\"items\":[{\"woNo\":\"W1\",\"planQty\":10}]}}"
+          }
+        }
+      },
+      {
+        "_resourceType": "script",
+        "request": {
+          "method": "GET",
+          "url": "https://mes.example.internal/static/app.js",
+          "queryString": [],
+          "headers": []
+        },
+        "response": {
+          "status": 200,
+          "content": { "mimeType": "application/javascript", "text": "console.log(1)" }
+        }
+      },
+      {
+        "_resourceType": "xhr",
+        "request": {
+          "method": "POST",
+          "url": "https://mes.example.internal/api/v2/workorders/1001/report",
+          "queryString": [],
+          "headers": [],
+          "postData": {
+            "mimeType": "application/json",
+            "text": "{\"qty\":5}"
+          }
+        },
+        "response": {
+          "status": 200,
+          "content": {
+            "mimeType": "application/json",
+            "text": "{\"code\":0,\"data\":{\"ok\":true}}"
+          }
+        }
+      }
+    ]
+  }
+}

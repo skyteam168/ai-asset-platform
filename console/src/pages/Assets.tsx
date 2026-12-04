@@ -9,6 +9,7 @@ import { ListTable } from "../ListTable";
 import { useAction, useLoad } from "../hooks";
 import type { Asset, GateRecord, ImpactItem, Release, TestCase, VersionDetail, VersionSummary } from "../types";
 import { t } from "../i18n";
+import { WorkflowFlowPreview } from "../components/WorkflowFlowPreview";
 import { SkillPackagePanel } from "./SkillEditor";
 import {
   APPROVER_ROLES, buildSkillSpec, buildWorkflowSpec, parseNames, publishedToolRef, skillProblem, workflowProblem, type SkillSheet, type WorkflowSheet,
@@ -552,6 +553,13 @@ function VersionPanel({
         }]
       : []),
     { key: "impact", label: t("影响"), children: <ImpactTab versionId={versionId} /> },
+    ...(assetType === "workflow"
+      ? [{
+          key: "flow",
+          label: t("流程图"),
+          children: <WorkflowFlowPreview spec={v.spec} />,
+        }]
+      : []),
     { key: "spec", label: "Spec", children: <JsonView value={v.spec} /> },
   ];
   return (

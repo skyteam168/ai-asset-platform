@@ -32,6 +32,11 @@ class ImportIn(BaseModel):
     model_profile: str | None = Field(
         default=None, description="enrich_descriptions=true 时必填，格式 name@semver"
     )
+    include_operations: list[str] | None = Field(
+        default=None,
+        description="仅导入这些 operation 名（勾选落库）；空或省略表示全部",
+        max_length=200,
+    )
 
 
 class TryOperationIn(BaseModel):
@@ -116,6 +121,7 @@ def router() -> APIRouter:
                     owner_org_id=body.owner_org_id,
                     enrich_descriptions=body.enrich_descriptions,
                     model_profile=body.model_profile,
+                    include_operations=body.include_operations,
                 )
             )
 
@@ -140,6 +146,32 @@ def router() -> APIRouter:
                     owner_org_id=body.owner_org_id,
                     enrich_descriptions=body.enrich_descriptions,
                     model_profile=body.model_profile,
+                    include_operations=body.include_operations,
+                )
+            )
+
+    @r.post(
+        f"{V}/importer/har",
+        operation_id="importHar",
+        status_code=200,
+        response_model=out.ImporterResult,
+    )
+    async def import_har(body: ImportIn, actor: ActorDep, db: DbDep) -> out.ImporterResult:
+        async with db.tx(actor.db_scope()) as conn:
+            return out.ImporterResult.model_validate(
+                await importer.import_har(
+                    conn,
+                    actor,
+                    document=body.document,
+                    connector_name=body.connector_name,
+                    domain=body.domain,
+                    system=body.system,
+                    persist=body.persist,
+                    connection_id=body.connection_id,
+                    owner_org_id=body.owner_org_id,
+                    enrich_descriptions=body.enrich_descriptions,
+                    model_profile=body.model_profile,
+                    include_operations=body.include_operations,
                 )
             )
 
