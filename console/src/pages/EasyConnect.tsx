@@ -9,7 +9,7 @@ import { get, post, put, type Page } from "../api";
 import { JsonView, PageCard, useOrgs } from "../components";
 import { useAction, useLoad } from "../hooks";
 import { t } from "../i18n";
-import type { Connection } from "../types";
+import type { Connection, Consumer } from "../types";
 
 interface OpRow {
   key: string;
@@ -20,9 +20,25 @@ interface OpRow {
   data: string;
   title?: string;
   description?: string;
+  params: Record<string, string>;
   selected: boolean;
+  /** 点测是否通过；未点测为 undefined，改了参数会清空。 */
+  passed?: boolean;
   sample?: unknown;
   tryError?: string;
+}
+
+/** AI 生成的 OpenAPI 预览里，工具与连接器操作的最小形状。 */
+interface ToolPreview {
+  name?: string;
+  description?: string;
+  connector_ref?: { operation?: string };
+}
+
+interface ConfigOp {
+  operation: string;
+  request: { method: string; path: string; query?: Record<string, string> };
+  response?: { data?: string; success_when?: string };
 }
 
 interface DraftOut {
@@ -33,7 +49,54 @@ interface DraftOut {
   drafts?: { asset_id: string; version_id: string; capability_id: string; state?: string }[];
 }
 
-type AuthMode = "none" | "cookie";
+type AuthMode = "none" | "cookie" | "bearer" | "api_key" | "login" | "shoe_mes";
+
+const DOMAINS = [
+  { value: "production", label: t("生产") },
+  { value: "facility", label: t("设备与厂务") },
+  { value: "finance", label: t("财务") },
+  { value: "common", label: t("通用") },
+];
+
+/** 鞋业 MES：先用公钥加密口令再换票。公钥不是口令，口令仍由运维当场输入并进保险箱。 */
+const SHOE_MES_AUTH: Record<string, unknown> = {
+  mode: "login",
+  path: "/api/yeagle-auth/auth/login",
+  token_path: "$.data",
+  ttl_from: "jwt_exp",
+  header: "Authorization",
+  prefix: "",
+  transform: [{
+    op: "rsa_encrypt",
+    public_key: "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAl8VcjD5fSC6pdGkUgl8CIT8JXFx0ESLFRO42gfHyzig+jwJVlp1wB3Xx4wNtRDaVbrr4kIh2knwhajgbdU03nIX7UgqepaZSPXH3TyssYjh0EGqIFPrLLR3lMGqgcwz2ctTgMH+sVo3eeV7pYBBqaLZwIUXacmYqog39uF1bPT8DBp5nDSgVLYUrEK1e2mAsmZqQeU0tlNajhzW6xD5M2lbgHmUUAJsH4uT63XRkLxZIRKrKyIIczdSiLP3N3nKHy7XavE2XByDpj/lDF1hsVAqy5HJZOjrsNye5Mauet7ZZmtgUl0/jFMFFEphDv8qPKX0CcyAj1NGe9i9pgelO2wIDAQAB",
+    padding: "PKCS1v15",
+    as: "encrypted_password",
+    input: "{{secret.password}}",
+  }],
+  body: {
+    grantType: "password",
+    userType: "local",
+    username: "{{secret.username}}",
+    password: "{{vars.encrypted_password}}",
+  },
+};
+
+/** 每行「名称=值」，空行忽略。 */
+function parseParams(text: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of (text ?? "").split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const i = trimmed.indexOf("=");
+    if (i <= 0) continue;
+    out[trimmed.slice(0, i).trim()] = trimmed.slice(i + 1).trim();
+  }
+  return out;
+}
+
+function queryTemplate(params: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.keys(params).map((k) => [k, `{{ args.${k} }}`]));
+}
 
 /** 中文系统名等 → 合法小写标识；无法派生时回落 fallback。 */
 function toIdent(raw: string, fallback: string): string {
@@ -46,28 +109,26 @@ export function EasyConnectPage() {
   const { companies } = useOrgs();
   const act = useAction();
   const existing = useLoad(() => get<Page<Connection>>("/connections"), []);
+  const consumers = useLoad(() => get<Page<Consumer>>("/consumers"), []);
   const [step, setStep] = useState(0);
+  const [domain, setDomain] = useState("production");
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [shelfMsg, setShelfMsg] = useState<string | null>(null);
+  const [checksReady, setChecksReady] = useState(false);
+  const [consumerId, setConsumerId] = useState<string | undefined>();
   const [connForm] = Form.useForm();
   const [authForm] = Form.useForm();
   const [connectionId, setConnectionId] = useState<string | null>(null);
   const [useExisting, setUseExisting] = useState(false);
-  const [authMode, setAuthMode] = useState<AuthMode>("none");
+  const [authMode, setAuthMode] = useState<AuthMode>("login");
   const [authCfg, setAuthCfg] = useState<Record<string, unknown>>({ mode: "none" });
   const [authOk, setAuthOk] = useState<string | null>(null);
-  const [ops, setOps] = useState<OpRow[]>([
-    {
-      key: "1",
-      operation: "data_report",
-      method: "GET",
-      path: "/index/welcome/data_report.html",
-      success_when: '$.msg == "success"',
-      data: "$.data",
-      title: t("看板数据"),
-      description: t("欢迎页报修统计列表，只读接口用于演示简易接入"),
-      selected: true,
-    },
-  ]);
+  const [ops, setOps] = useState<OpRow[]>([]);
   const [opForm] = Form.useForm();
+  const [aiText, setAiText] = useState("");
+  const [aiModel, setAiModel] = useState("");
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiNote, setAiNote] = useState<string | null>(null);
   const [result, setResult] = useState<DraftOut | null>(null);
   const scheme = Form.useWatch("scheme", connForm) as string | undefined;
   const exception = scheme === "http";
@@ -75,15 +136,23 @@ export function EasyConnectPage() {
   const connectorConfig = useMemo(
     () => ({
       auth: authCfg,
-      operations: ops.map((o) => ({
-        operation: o.operation,
-        mode: o.method === "GET" || o.method === "HEAD" ? "read" : "write",
-        request: { method: o.method, path: o.path, headers: { Accept: "application/json" } },
-        response: {
-          data: o.data || "$.data",
-          ...(o.success_when ? { success_when: o.success_when } : {}),
-        },
-      })),
+      operations: ops.map((o) => {
+        const query = queryTemplate(o.params);
+        return {
+          operation: o.operation,
+          mode: "read",
+          request: {
+            method: o.method,
+            path: o.path,
+            headers: { Accept: "application/json" },
+            ...(Object.keys(query).length ? { query } : {}),
+          },
+          response: {
+            data: o.data || "$.data",
+            ...(o.success_when ? { success_when: o.success_when } : {}),
+          },
+        };
+      }),
     }),
     [ops, authCfg],
   );
@@ -129,35 +198,55 @@ export function EasyConnectPage() {
       return;
     }
     const v = await authForm.validateFields();
+    let credBody: Record<string, string>;
+    let auth: Record<string, unknown>;
+    if (authMode === "bearer") {
+      credBody = { token: v.token };
+      auth = { mode: "bearer" };
+    } else if (authMode === "api_key") {
+      credBody = { api_key: v.api_key };
+      auth = { mode: "api_key", header: v.header || "X-API-Key" };
+    } else if (authMode === "login") {
+      credBody = { username: v.username, password: v.password };
+      auth = {
+        mode: "login",
+        path: v.login_path,
+        token_path: v.token_path || "$.data.token",
+        ttl_s: 1800,
+      };
+    } else if (authMode === "shoe_mes") {
+      credBody = { username: v.username, password: v.password };
+      auth = SHOE_MES_AUTH;
+    } else {
+      credBody = { username: v.username, password: v.password };
+      auth = {
+        mode: "cookie",
+        path: v.login_path,
+        body_encoding: "form",
+        username_field: v.username_field,
+        password_field: v.password_field,
+        cookie_name: v.cookie_name,
+        success_when: v.success_when,
+        ttl_s: 7200,
+      };
+    }
     const cred = await act(
-      () => put<{ id: string; credential_ref: string }>(`/connections/${connectionId}/credentials`, {
-        username: v.username,
-        password: v.password,
-      }),
+      () => put<{ id: string; credential_ref: string }>(`/connections/${connectionId}/credentials`, credBody),
       t("凭据已写入密管"),
     );
     if (!cred) return;
-    const auth = {
-      mode: "cookie",
-      path: v.login_path,
-      body_encoding: "form",
-      username_field: v.username_field,
-      password_field: v.password_field,
-      cookie_name: v.cookie_name,
-      success_when: v.success_when,
-      ttl_s: 7200,
-    };
     const probe = await act(() => post<{ ok: boolean; detail?: string; cookie_name?: string; expires_in_s?: number }>(
       `/connections/${connectionId}/test-auth`,
       { auth },
     ));
-    if (!probe) return;
-    if (!probe.ok) {
+    if (!probe?.ok) {
       setAuthOk(null);
       return;
     }
     setAuthCfg(auth);
-    setAuthOk(t("登录测试通过（Cookie {0}，约 {1} 秒）", [probe.cookie_name ?? "PHPSESSID", String(probe.expires_in_s ?? "?")]));
+    setAuthOk(authMode === "cookie"
+      ? t("登录测试通过（Cookie {0}，约 {1} 秒）", [probe.cookie_name ?? "PHPSESSID", String(probe.expires_in_s ?? "?")])
+      : t("登录测试通过，可以添加接口了。"));
     setStep(2);
   };
 
@@ -174,10 +263,11 @@ export function EasyConnectPage() {
         data: v.data || "$.data",
         title: v.title,
         description: v.description,
-        selected: true,
+        params: parseParams(v.params_text),
+        selected: false,
       },
     ]);
-    opForm.resetFields(["operation", "path", "title", "description", "success_when", "data"]);
+    opForm.resetFields(["operation", "path", "title", "description", "success_when", "data", "params_text"]);
   };
 
   const tryOp = async (row: OpRow) => {
@@ -188,27 +278,121 @@ export function EasyConnectPage() {
         connection_id: connectionId,
         connector_config: connectorConfig,
         operation: row.operation,
-        params: {},
+        params: row.params,
         allow_write: false,
       },
     ));
     setOps((prev) => prev.map((o) => (
       o.key === row.key
-        ? { ...o, sample: out?.sample, tryError: out ? undefined : t("点测失败") }
+        ? {
+          ...o,
+          sample: out ?? undefined,
+          passed: Boolean(out?.ok),
+          selected: Boolean(out?.ok),
+          tryError: out ? undefined : t("点测失败"),
+        }
         : o
     )));
+  };
+
+  /** 改了参数，之前的点测结果作废，必须重新点测通过才能勾选。 */
+  const setParam = (key: string, name: string, value: string) => {
+    setOps((prev) => prev.map((o) => (
+      o.key === key
+        ? { ...o, params: { ...o.params, [name]: value }, passed: undefined, sample: undefined, tryError: undefined, selected: false }
+        : o
+    )));
+  };
+
+  /** AI 只生成只读候选：GET 且不含路径参数；写操作与路径参数接口直接跳过。候选仍需点测通过才能勾选。 */
+  const suggestOps = async () => {
+    if (!connectionId) return;
+    if (aiText.trim().length < 20) {
+      setAiNote(t("说明至少写 20 个字，例如：查询某车间当天的产量日报，只读。"));
+      return;
+    }
+    if (!/^[\w.-]+@\d+\.\d+\.\d+$/.test(aiModel.trim())) {
+      setAiNote(t("模型档案格式为 名称@x.y.z，例如 gpt-4o-mini@1.0.0"));
+      return;
+    }
+    const sys = toIdent(String(connForm.getFieldValue("system_key") || "system"), "system");
+    setAiBusy(true);
+    const gen = await act(() => post<{ document: string; warnings: string[] }>("/importer/generate-openapi", {
+      description: aiText.trim(),
+      model_profile: aiModel.trim(),
+      extras: [],
+      domain_hint: domain,
+      system_hint: sys,
+      connection_id: connectionId,
+    }));
+    if (!gen) {
+      setAiBusy(false);
+      setAiNote(t("生成失败，请检查模型档案或说明文字。"));
+      return;
+    }
+    const preview = await act(() => post<{ tools: ToolPreview[]; connector_config: { operations?: ConfigOp[] } }>(
+      "/importer/openapi",
+      {
+        document: gen.document,
+        connector_name: toIdent(`${sys}_ai`, "system_ai"),
+        domain,
+        system: sys,
+        persist: false,
+        connection_id: null,
+        owner_org_id: null,
+        enrich_descriptions: false,
+        model_profile: null,
+        include_operations: null,
+      },
+    ));
+    setAiBusy(false);
+    if (!preview) {
+      setAiNote(t("候选接口解析失败，请换个说明再试。"));
+      return;
+    }
+    const cfgOps = preview.connector_config.operations ?? [];
+    const existing = new Set(ops.map((o) => o.operation));
+    const rows: OpRow[] = [];
+    let skipped = 0;
+    for (const tool of preview.tools ?? []) {
+      const opName = tool.connector_ref?.operation ?? "";
+      const cfg = cfgOps.find((c) => c.operation === opName);
+      if (!cfg || existing.has(opName)) continue;
+      if (cfg.request.method !== "GET" || cfg.request.path.includes("{{")) {
+        skipped += 1;
+        continue;
+      }
+      rows.push({
+        key: `ai-${opName}`,
+        operation: opName,
+        method: cfg.request.method,
+        path: cfg.request.path,
+        success_when: cfg.response?.success_when,
+        data: cfg.response?.data || "$.data",
+        title: tool.name || opName,
+        description: tool.description,
+        params: Object.fromEntries(Object.keys(cfg.request.query ?? {}).map((k) => [k, ""])),
+        selected: false,
+      });
+    }
+    if (!rows.length) {
+      setAiNote(t("没有可用的只读候选。AI 给出的接口多为写操作或需要路径参数，已跳过 {0} 个。", [String(skipped)]));
+      return;
+    }
+    setOps((prev) => [...prev, ...rows]);
+    setAiNote(t("已列出 {0} 个只读候选（跳过 {1} 个写操作或需路径参数的接口）。请填参数、逐条点测，通过后才能勾选。", [String(rows.length), String(skipped)]));
   };
 
   const persist = async () => {
     if (!connectionId) return;
     const selected = ops.filter((o) => o.selected);
     if (!selected.length) return;
-    const sk = String(connForm.getFieldValue("system_key") || "repair");
-    const system = toIdent(sk, "repair");
-    const connector_name = toIdent(`${system}_easy`, "repair_easy");
+    const sk = String(connForm.getFieldValue("system_key") || "system");
+    const system = toIdent(sk, "system");
+    const connector_name = toIdent(`${system}_easy`, "system_easy");
     const body = {
       connector_name,
-      domain: "facility",
+      domain,
       system,
       connection_id: connectionId,
       auth: authCfg,
@@ -217,6 +401,8 @@ export function EasyConnectPage() {
         operation: o.operation,
         method: o.method,
         path: o.path,
+        mode: "read",
+        query: queryTemplate(o.params),
         success_when: o.success_when,
         data: o.data,
         title: o.title,
@@ -226,33 +412,126 @@ export function EasyConnectPage() {
     const r = await act(() => post<DraftOut>("/importer/manual", body), t("已生成 Tool 草稿"));
     if (r) {
       setResult(r);
+      setChecksReady(false);
+      setShelfMsg(null);
       setStep(3);
     }
+  };
+
+  const companyCode = () => {
+    const id = connForm.getFieldValue("company_id") as string | undefined;
+    return companies.find((c) => c.id === id)?.code ?? "HQ";
+  };
+
+  const prepareShelf = async () => {
+    const drafts = result?.drafts ?? [];
+    if (!drafts.length) return;
+    const code = companyCode();
+    for (const d of drafts) {
+      const opName = d.capability_id.split(".").pop() ?? "";
+      const row = ops.find((o) => o.operation === opName);
+      const args = row?.params ?? {};
+      const functional = await act(() => post(`/versions/${d.version_id}/test-cases`, {
+        name: "正常查询",
+        kind: "functional",
+        args,
+        principal: { company: code, clearance: 2 },
+        expect: { status: "succeeded" },
+        critical: true,
+      }));
+      if (!functional) return;
+      const permission = await act(() => post(`/versions/${d.version_id}/test-cases`, {
+        name: "无授权被拒",
+        kind: "permission",
+        args,
+        principal: { company: code, granted: false },
+        expect: { status: "failed", error_code: "PERMISSION_DENIED" },
+        critical: true,
+      }));
+      if (!permission) return;
+      const sheet = await act(() => put(`/versions/${d.version_id}/acceptance`, {
+        scenarios: [row?.title || d.capability_id],
+        accuracy: 0.95,
+        max_latency_ms: 8000,
+      }));
+      if (!sheet) return;
+      const submitted = await act(() => post<{ passed: boolean; problems?: string[] }>(`/versions/${d.version_id}/submit`));
+      if (!submitted) return;
+      if (!submitted.passed) {
+        setChecksReady(false);
+        setShelfMsg(t("检查未通过：{0}", [(submitted.problems ?? []).join("；") || d.capability_id]));
+        return;
+      }
+    }
+    setChecksReady(true);
+    setShelfMsg(t("检查材料已提交。请业务负责人、安全负责人分别打开「审批待办」点通过，不能是同一个人，也不用填写 JSON。"));
+  };
+
+  const runLab = async () => {
+    const drafts = result?.drafts ?? [];
+    for (const d of drafts) {
+      const lab = await act(() => post<{ passed: boolean }>(`/versions/${d.version_id}/run-tests`));
+      if (!lab) return;
+      if (!lab.passed) {
+        setShelfMsg(t("自动检查未通过"));
+        return;
+      }
+    }
+    setShelfMsg(t("自动检查已通过，等待两位负责人审批。"));
+  };
+
+  const giveToWorkbench = async (consumerId: string) => {
+    const drafts = result?.drafts ?? [];
+    const consumer = (consumers.data?.items ?? []).find((c) => c.id === consumerId);
+    if (!consumer || !drafts.length) return;
+    const ceiling = await act(() => post<{ id: string }>("/grant-ceilings", {
+      company_id: consumer.company_id,
+      asset_set: { asset_ids: drafts.map((d) => d.asset_id) },
+      max_classification: 2,
+    }), t("已下发"));
+    if (!ceiling?.id) return;
+    const env = String(connForm.getFieldValue("env") || "test");
+    const expires = new Date(Date.now() + 180 * 24 * 3600 * 1000).toISOString();
+    for (const d of drafts) {
+      const grant = await act(() => post("/grants", {
+        asset_id: d.asset_id,
+        ceiling_id: ceiling.id,
+        grantee_type: "consumer",
+        grantee_id: consumer.id,
+        env,
+        expires_at: expires,
+      }));
+      if (!grant) return;
+    }
+    setShelfMsg(t("授权已写好。审批通过并在资产页发布后，让工作台刷新工具列表。测试环境全量时，最少调用次数填 0。"));
   };
 
   return (
     <PageCard>
       <Typography.Title level={4} style={{ marginTop: 0 }}>{t("简易接入")}</Typography.Title>
       <Typography.Paragraph type="secondary">
-        {t("四步：登记系统 → 鉴权（可选 Cookie 会话）→ 手工添加接口并点测 → 勾选生成 Tool 草稿。上架 MCP 仍须过门禁与授权。")}
+        {t("登记系统，选择登录方式，添加要查询的接口。草稿生成后可以准备检查，并直接发给工作台。业务验收和安全审核仍要另外两个人点通过。")}
       </Typography.Paragraph>
       <Steps
         current={step}
         style={{ marginBottom: 24 }}
         items={[
           { title: t("系统") },
-          { title: t("鉴权") },
+          { title: t("怎么登录") },
           { title: t("接口") },
-          { title: t("生成") },
+          { title: t("上架") },
         ]}
       />
 
       {step === 0 && (
-        <Form form={connForm} layout="vertical" initialValues={{ scheme: "http", env: "test", tls_mode: "system_ca", system_key: "repair" }}
+        <Form form={connForm} layout="vertical" initialValues={{ scheme: "http", env: "test", tls_mode: "system_ca" }}
           onValuesChange={(ch) => {
             if (ch.scheme === "http") connForm.setFieldsValue({ base_url: "http://" });
             if (ch.scheme === "https") connForm.setFieldsValue({ base_url: "https://", tls_mode: "system_ca" });
           }}>
+          <Form.Item label={t("所属领域")}>
+            <Select style={{ width: 200 }} value={domain} onChange={setDomain} options={DOMAINS} />
+          </Form.Item>
           <Radio.Group
             value={useExisting ? "existing" : "new"}
             onChange={(e) => setUseExisting(e.target.value === "existing")}
@@ -283,7 +562,7 @@ export function EasyConnectPage() {
                 </Form.Item>
                 <Form.Item name="system_key" label={t("系统")}
                   rules={[{ required: true, pattern: /^[a-z][a-z0-9_]{1,63}$/, message: t("小写字母开头，仅含 a-z / 0-9 / _") }]}>
-                  <Input placeholder="repair" />
+                  <Input placeholder="shoe_mes" />
                 </Form.Item>
                 <Form.Item name="env" label={t("环境")}>
                   <Select style={{ width: 120 }} options={["sandbox", "test", "staging", "prod"].map((e) => ({ value: e, label: e }))} />
@@ -331,11 +610,85 @@ export function EasyConnectPage() {
       {step === 1 && (
         <Space direction="vertical" style={{ width: "100%" }} size="middle">
           <Typography.Text type="secondary">{t("连接")}：<Typography.Text code>{connectionId}</Typography.Text></Typography.Text>
-          <Radio.Group value={authMode} onChange={(e) => setAuthMode(e.target.value as AuthMode)}
+          <Radio.Group value={authMode} onChange={(e) => {
+            const mode = e.target.value as AuthMode;
+            setAuthMode(mode);
+            setAuthOk(null);
+            authForm.resetFields();
+            if (mode === "login") authForm.setFieldsValue({ login_path: "/api/login", token_path: "$.data.token" });
+            if (mode === "api_key") authForm.setFieldsValue({ header: "X-API-Key" });
+            if (mode === "cookie") authForm.setFieldsValue({
+              login_path: "/Index/login/login_do.html",
+              username_field: "user_name",
+              password_field: "password",
+              cookie_name: "PHPSESSID",
+              success_when: "$.code == 1",
+            });
+          }}
+            optionType="button"
             options={[
-              { value: "none", label: t("无需登录") },
-              { value: "cookie", label: t("Cookie 会话（form 登录）") },
+              { value: "none", label: t("不用登录") },
+              { value: "login", label: t("账号密码换令牌") },
+              { value: "shoe_mes", label: t("鞋业 MES") },
+              { value: "bearer", label: t("固定令牌") },
+              { value: "api_key", label: t("接口密钥") },
+              { value: "cookie", label: t("网页登录（Cookie）") },
             ]} />
+          {authMode === "bearer" && (
+            <Form form={authForm} layout="vertical">
+              <Form.Item name="token" label={t("令牌")} rules={[{ required: true }]}
+                extra={t("只写入保险箱，不会出现在日志里。")}>
+                <Input.Password autoComplete="new-password" style={{ maxWidth: 480 }} />
+              </Form.Item>
+            </Form>
+          )}
+          {authMode === "api_key" && (
+            <Form form={authForm} layout="vertical" initialValues={{ header: "X-API-Key" }}>
+              <Space wrap align="start">
+                <Form.Item name="header" label={t("请求头名称")} rules={[{ required: true }]}>
+                  <Input style={{ width: 180 }} />
+                </Form.Item>
+                <Form.Item name="api_key" label={t("密钥")} rules={[{ required: true }]}>
+                  <Input.Password autoComplete="new-password" style={{ width: 280 }} />
+                </Form.Item>
+              </Space>
+            </Form>
+          )}
+          {authMode === "login" && (
+            <Form form={authForm} layout="vertical" initialValues={{ login_path: "/api/login", token_path: "$.data.token" }}>
+              <Space wrap align="start">
+                <Form.Item name="login_path" label={t("登录路径")} rules={[{ required: true }]} style={{ minWidth: 280 }}>
+                  <Input />
+                </Form.Item>
+                <Form.Item name="token_path" label={t("令牌位置")} extra={t("例如 $.data.token。不知道就先试 $.data.token 或 $.data")}>
+                  <Input style={{ width: 220 }} />
+                </Form.Item>
+              </Space>
+              <Space wrap align="start">
+                <Form.Item name="username" label={t("用户名")} rules={[{ required: true }]}>
+                  <Input autoComplete="off" style={{ width: 220 }} />
+                </Form.Item>
+                <Form.Item name="password" label={t("密码")} rules={[{ required: true }]}>
+                  <Input.Password autoComplete="new-password" style={{ width: 220 }} />
+                </Form.Item>
+              </Space>
+              <Alert type="info" showIcon message={t("账号密码只写入 OpenBao，不会出现在日志或接口响应中。")} />
+            </Form>
+          )}
+          {authMode === "shoe_mes" && (
+            <Form form={authForm} layout="vertical">
+              <Alert type="info" showIcon style={{ marginBottom: 12 }}
+                message={t("鞋业 MES 会先取公钥再加密口令。你只填账号和密码。")} />
+              <Space wrap align="start">
+                <Form.Item name="username" label={t("用户名")} rules={[{ required: true }]}>
+                  <Input autoComplete="off" style={{ width: 220 }} />
+                </Form.Item>
+                <Form.Item name="password" label={t("密码")} rules={[{ required: true }]}>
+                  <Input.Password autoComplete="new-password" style={{ width: 220 }} />
+                </Form.Item>
+              </Space>
+            </Form>
+          )}
           {authMode === "cookie" && (
             <Form form={authForm} layout="vertical" initialValues={{
               login_path: "/Index/login/login_do.html",
@@ -386,25 +739,57 @@ export function EasyConnectPage() {
 
       {step === 2 && (
         <Space direction="vertical" style={{ width: "100%" }} size="middle">
-          <Form form={opForm} layout="inline" initialValues={{ method: "GET", data: "$.data" }}>
-            <Form.Item name="operation" rules={[{ required: true, pattern: /^[a-z][a-z0-9_]{1,63}$/ }]} label={t("操作名")}>
-              <Input placeholder="data_report" />
+          <Alert type="info" showIcon message={t("这里只登记查询。会改数据的接口先不要加。")} />
+          {shelfMsg && <Alert type="warning" showIcon message={shelfMsg} />}
+          <Space direction="vertical" style={{ width: "100%" }} size={4}>
+            <Typography.Text strong>{t("AI 帮我找接口")}</Typography.Text>
+            <Typography.Text type="secondary">
+              {t("AI 只生成只读候选，不会直接上架。候选要先填参数、点测通过，才能勾选。")}
+            </Typography.Text>
+            <Input.TextArea rows={2} value={aiText} onChange={(e) => setAiText(e.target.value)}
+              placeholder={t("用一两句话说明要查什么，例如：查询某车间当天的产量日报，只读。")} style={{ maxWidth: 480 }} />
+            <Space wrap>
+              <Input addonBefore={t("模型档案")} value={aiModel} onChange={(e) => setAiModel(e.target.value)}
+                placeholder="gpt-4o-mini@1.0.0" style={{ width: 340 }} />
+              <Button onClick={() => void suggestOps()} loading={aiBusy} disabled={!connectionId}>{t("生成候选接口")}</Button>
+            </Space>
+            {aiNote && <Typography.Text type="secondary">{aiNote}</Typography.Text>}
+          </Space>
+          {!ops.length && <Typography.Text type="secondary">{t("还没有接口。在下面填写路径后点添加。")}</Typography.Text>}
+          <Form form={opForm} layout="vertical" initialValues={{ method: "GET", data: "$.data" }}>
+            <Space wrap align="start">
+              <Form.Item name="title" label={t("给接口起个名字")} rules={[{ required: true }]}>
+                <Input placeholder={t("产量日报")} style={{ width: 180 }} />
+              </Form.Item>
+              <Form.Item name="operation" label={t("英文标识")} rules={[{ required: true, pattern: /^[a-z][a-z0-9_]{1,63}$/, message: t("小写字母开头，仅含 a-z / 0-9 / _") }]}>
+                <Input placeholder="daily_report" style={{ width: 180 }} />
+              </Form.Item>
+              <Form.Item name="method" label={t("方法")}>
+                <Select style={{ width: 100 }} options={["GET", "POST"].map((m) => ({ value: m, label: m }))} />
+              </Form.Item>
+              <Form.Item name="path" label={t("路径")} rules={[{ required: true }]}>
+                <Input placeholder="/api/..." style={{ width: 280 }} />
+              </Form.Item>
+            </Space>
+            <Form.Item name="params_text" label={t("参数，每行一个，例如 ckno=V1")}>
+              <Input.TextArea rows={3} placeholder={"ckno=V1\nfdrq=2026-11-23"} style={{ maxWidth: 480 }} />
             </Form.Item>
-            <Form.Item name="method" label={t("方法")}>
-              <Select style={{ width: 100 }} options={["GET", "POST", "PUT", "PATCH", "DELETE"].map((m) => ({ value: m, label: m }))} />
+            <Form.Item name="description" label={t("说明")}>
+              <Input placeholder={t("给工作台看的一句话")} style={{ maxWidth: 480 }} />
             </Form.Item>
-            <Form.Item name="path" rules={[{ required: true }]} label={t("路径")}>
-              <Input placeholder="/api/..." style={{ width: 260 }} />
-            </Form.Item>
-            <Form.Item name="success_when" label={t("成功条件")}>
-              <Input placeholder='$.msg == "success"' style={{ width: 180 }} />
-            </Form.Item>
-            <Form.Item name="data" label={t("数据路径")}>
-              <Input style={{ width: 120 }} />
-            </Form.Item>
-            <Form.Item name="title" label={t("标题")}>
-              <Input />
-            </Form.Item>
+            <Button type="link" style={{ paddingLeft: 0 }} onClick={() => setShowAdvanced((v) => !v)}>
+              {showAdvanced ? t("收起高级") : t("高级：成功条件和数据位置")}
+            </Button>
+            {showAdvanced && (
+              <Space wrap align="start">
+                <Form.Item name="success_when" label={t("成功条件")}>
+                  <Input placeholder='$.msg == "success"' style={{ width: 220 }} />
+                </Form.Item>
+                <Form.Item name="data" label={t("数据路径")}>
+                  <Input style={{ width: 140 }} />
+                </Form.Item>
+              </Space>
+            )}
             <Button onClick={() => void addOp()}>{t("添加接口")}</Button>
           </Form>
           <Table
@@ -417,14 +802,27 @@ export function EasyConnectPage() {
                 title: t("选用"),
                 dataIndex: "selected",
                 render: (v: boolean, r) => (
-                  <input type="checkbox" checked={v} onChange={(e) => {
-                    setOps((prev) => prev.map((o) => (o.key === r.key ? { ...o, selected: e.target.checked } : o)));
-                  }} />
+                  <input type="checkbox" checked={v} disabled={!r.passed} title={r.passed ? undefined : t("先点测通过才能勾选")}
+                    onChange={(e) => {
+                      setOps((prev) => prev.map((o) => (o.key === r.key ? { ...o, selected: e.target.checked } : o)));
+                    }} />
                 ),
               },
               { title: t("操作名"), dataIndex: "operation", render: (v) => <Typography.Text code>{v}</Typography.Text> },
               { title: t("方法"), dataIndex: "method", render: (v) => <Tag>{v}</Tag> },
               { title: t("路径"), dataIndex: "path", render: (v) => <Typography.Text code>{v}</Typography.Text> },
+              {
+                title: t("参数值"),
+                key: "params",
+                render: (_, r) => Object.keys(r.params).length ? (
+                  <Space direction="vertical" size={2}>
+                    {Object.keys(r.params).map((k) => (
+                      <Input key={k} size="small" addonBefore={k} value={r.params[k]} style={{ width: 260 }}
+                        onChange={(e) => setParam(r.key, k, e.target.value)} />
+                    ))}
+                  </Space>
+                ) : <Typography.Text type="secondary">—</Typography.Text>,
+              },
               {
                 title: t("操作"),
                 key: "ops",
@@ -468,12 +866,30 @@ export function EasyConnectPage() {
               { title: t("状态"), dataIndex: "state" },
             ]}
           />
+          {shelfMsg && <Alert type={checksReady ? "success" : "warning"} showIcon message={shelfMsg} />}
+          <Space wrap>
+            <Button type="primary" onClick={() => void prepareShelf()}>{t("准备检查")}</Button>
+            <Button onClick={() => void runLab()} disabled={!checksReady}>{t("运行自动检查")}</Button>
+          </Space>
+          <Space wrap align="end">
+            <Select
+              style={{ width: 280 }}
+              placeholder={t("工作台消费方")}
+              loading={consumers.loading}
+              value={consumerId}
+              options={(consumers.data?.items ?? []).map((c) => ({ value: c.id, label: c.client_id }))}
+              onChange={setConsumerId}
+            />
+            <Button type="primary" disabled={!consumerId} onClick={() => consumerId && void giveToWorkbench(consumerId)}>
+              {t("发给工作台")}
+            </Button>
+          </Space>
           <Typography.Paragraph>
-            {t("下一步到「资产与门禁」补测试与审批，通过后授权给消费方，即可经 MCP 调用。")}
-            {" "}
+            <Link to="/approvals">{t("去审批待办")}</Link>
+            {" · "}
             <Link to="/assets">{t("去资产与门禁")}</Link>
           </Typography.Paragraph>
-          <Button onClick={() => { setStep(0); setResult(null); setConnectionId(null); }}>{t("再接一个系统")}</Button>
+          <Button onClick={() => { setStep(0); setResult(null); setConnectionId(null); setShelfMsg(null); setChecksReady(false); }}>{t("再接一个系统")}</Button>
         </Space>
       )}
     </PageCard>

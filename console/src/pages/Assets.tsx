@@ -1,4 +1,4 @@
-import { Alert, Button, Card, Drawer, Form, Input, InputNumber, Modal, Select, Space, Steps, Tabs, Tag, Tooltip, Typography } from "antd";
+import { Alert, Button, Card, Collapse, Drawer, Form, Input, InputNumber, Modal, Select, Space, Steps, Tabs, Tag, Tooltip, Typography } from "antd";
 import { useEffect, useMemo, useState } from "react";
 import { del, get, post, put, type Page } from "../api";
 import { useAuth } from "../auth";
@@ -10,6 +10,9 @@ import { useAction, useLoad } from "../hooks";
 import type { Asset, GateRecord, ImpactItem, Release, TestCase, VersionDetail, VersionSummary } from "../types";
 import { t } from "../i18n";
 import { SkillPackagePanel } from "./SkillEditor";
+import {
+  APPROVER_ROLES, buildSkillSpec, buildWorkflowSpec, parseNames, publishedToolRef, skillProblem, workflowProblem, type SkillSheet, type WorkflowSheet,
+} from "./confirmSheet";
 
 const LIFECYCLE = ["draft", "testing", "in_review", "approved", "canary", "active", "deprecated", "retired"];
 
@@ -298,7 +301,7 @@ export const SPEC_TEMPLATES: Record<string, { schema: string; spec: unknown }> =
           type: "tool",
           ref: "finance.erp.update_po@1.0.0",
           args: { po: "$input.order_id", body: "$input.payload" },
-          compensation_ref: "finance.erp.revert_po@1.0.0",
+          compensation: "finance.erp.revert_po@1.0.0",
           next: "done",
         },
         { id: "done", type: "end", output: { order_id: "$input.order_id", approved: true } },
@@ -314,19 +317,155 @@ export const SPEC_TEMPLATES: Record<string, { schema: string; spec: unknown }> =
 
 export const specTemplate = (type: string) => JSON.stringify(SPEC_TEMPLATES[type]?.spec ?? {}, null, 2);
 
+function roleLabel(role: string): string {
+  return role === "data_owner" ? t("数据负责人") : t("业务负责人");
+}
+
+/** 确认单：选 Tool、填名称和审批人，直接生成 workflow / skill 的 Spec，不用手写 JSON。 */
+function ConfirmSheet({ type, onChange }: {
+  type: "workflow" | "skill";
+  onChange: (spec: Record<string, unknown> | null, problem: string | null) => void;
+}) {
+  const assets = useLoad(() => get<Page<Asset>>("/assets"), []);
+  const { companies } = useOrgs();
+  const [name, setName] = useState("");
+  const [capOverride, setCapOverride] = useState<string | null>(null);
+  const [description, setDescription] = useState("");
+  const [inputsText, setInputsText] = useState("");
+  const [readRef, setReadRef] = useState<string | null>(null);
+  const [writeRef, setWriteRef] = useState<string | null>(null);
+  const [compRef, setCompRef] = useState<string | null>(null);
+  const [role, setRole] = useState<string>(APPROVER_ROLES[0]);
+  const [company, setCompany] = useState<string | null>(null);
+  const [skillTools, setSkillTools] = useState<string[]>([]);
+
+  const toolOptions = useMemo(
+    () => (assets.data?.items ?? []).flatMap((a) => {
+      const ref = publishedToolRef(a);
+      return ref ? [{ value: ref, label: ref }] : [];
+    }),
+    [assets.data],
+  );
+  const companyOptions = companies.map((c) => ({ value: c.code, label: `${c.code} · ${c.name}` }));
+  const roleOptions = APPROVER_ROLES.map((r) => ({ value: r, label: roleLabel(r) }));
+
+  const capability = capOverride ?? (name ? `agent.ops.${name}` : "");
+  const wf: WorkflowSheet = {
+    name, capability, description, inputs: parseNames(inputsText), readRef, writeRef, compensationRef: compRef,
+    approverRole: role, approverCompany: company ?? "", version: "1.0.0",
+  };
+  const sk: SkillSheet = { name, description, tools: skillTools };
+  const problem = type === "workflow" ? workflowProblem(wf) : skillProblem(sk);
+  const spec = problem ? null : type === "workflow" ? buildWorkflowSpec(wf) : buildSkillSpec(sk);
+  const key = JSON.stringify([spec, problem]);
+  useEffect(() => {
+    onChange(spec, problem);
+  }, [key]);
+
+  const nameField = (
+    <Form.Item label={t("名称（英文标识）")}>
+      <Input value={name} placeholder="write_order" onChange={(e) => setName(e.target.value.trim())} />
+    </Form.Item>
+  );
+  const descField = (
+    <Form.Item label={t("说明")}>
+      <Input value={description} onChange={(e) => setDescription(e.target.value)} />
+    </Form.Item>
+  );
+
+  if (type === "skill") {
+    return (
+      <Space direction="vertical" style={{ width: "100%" }} size={0}>
+        <Typography.Text type="secondary" style={{ marginBottom: 8 }}>
+          {t("确认单：选要用的 Tool，系统生成 Skill，不用写 JSON。")}
+        </Typography.Text>
+        {assets.data && toolOptions.length === 0 && (
+          <Alert type="warning" showIcon style={{ marginBottom: 12 }}
+            message={t("还没有已发布的 Tool。先让 Tool 走完审批并发布（approved 及以后），这里才能选。")} />
+        )}
+        {nameField}
+        {descField}
+        <Form.Item label={t("用到的 Tool")}>
+          <Select mode="multiple" value={skillTools} options={toolOptions} placeholder={t("选择已发布的 Tool")}
+            onChange={(v: string[]) => setSkillTools(v)} />
+        </Form.Item>
+        <Alert type={problem ? "warning" : "success"} showIcon message={problem ?? t("确认单已完整，可以创建版本")} />
+      </Space>
+    );
+  }
+
+  return (
+    <Space direction="vertical" style={{ width: "100%" }} size={0}>
+      <Typography.Text type="secondary" style={{ marginBottom: 8 }}>
+        {t("确认单：选 Tool 和审批人，系统生成流程，不用写 JSON。")}
+      </Typography.Text>
+      {assets.data && toolOptions.length === 0 && (
+        <Alert type="warning" showIcon style={{ marginBottom: 12 }}
+          message={t("还没有已发布的 Tool。先让 Tool 走完审批并发布（approved 及以后），这里才能选。")} />
+      )}
+      {nameField}
+      <Form.Item label={t("能力 ID（默认按名称生成，可改）")}>
+        <Input value={capability} placeholder="agent.ops.write_order" onChange={(e) => setCapOverride(e.target.value.trim())} />
+      </Form.Item>
+      {descField}
+      <Form.Item label={t("输入参数（每行一个）")} extra={t("这些参数会原样传给先查和写入的 Tool")}>
+        <Input.TextArea rows={3} value={inputsText} placeholder={"order_id\nreason"}
+          onChange={(e) => setInputsText(e.target.value)} />
+      </Form.Item>
+      <Form.Item label={t("先查哪个 Tool（可选）")}>
+        <Select allowClear value={readRef ?? undefined} options={toolOptions} placeholder={t("不需要先查就留空")}
+          onChange={(v) => setReadRef(v ?? null)} />
+      </Form.Item>
+      <Form.Item label={t("写入哪个 Tool")}>
+        <Select value={writeRef ?? undefined} options={toolOptions} placeholder={t("选择要执行写操作的 Tool")}
+          onChange={(v) => setWriteRef(v ?? null)} />
+      </Form.Item>
+      <Form.Item label={t("撤销 Tool（可选）")} extra={t("没有撤销 Tool 时，写入标记为不可撤销，所以必须经过审批。")}>
+        <Select allowClear value={compRef ?? undefined} options={toolOptions} placeholder={t("没有就留空")}
+          onChange={(v) => setCompRef(v ?? null)} />
+      </Form.Item>
+      <Space style={{ width: "100%" }} align="start" wrap>
+        <Form.Item label={t("审批角色")} style={{ minWidth: 200 }}>
+          <Select value={role} options={roleOptions} onChange={(v) => setRole(v)} />
+        </Form.Item>
+        <Form.Item label={t("审批人所属公司")} style={{ minWidth: 240 }}>
+          <Select value={company ?? undefined} options={companyOptions} placeholder={t("选择公司")}
+            onChange={(v) => setCompany(v ?? null)} />
+        </Form.Item>
+      </Space>
+      <Steps size="small" items={[
+        { title: t("先查"), description: readRef ?? t("无需先查") },
+        { title: t("审批"), description: company ? `${roleLabel(role)} · ${company}` : t("未选") },
+        { title: t("写入"), description: writeRef ?? t("未选") },
+        { title: t("完成"), description: compRef ? t("失败时用 {0} 撤销", [compRef]) : t("不可撤销，须审批") },
+      ]} style={{ margin: "8px 0 12px" }} />
+      <Alert type={problem ? "warning" : "success"} showIcon message={problem ?? t("确认单已完整，可以创建版本")} />
+    </Space>
+  );
+}
+
 function NewVersion(p: { asset: Asset; open: boolean; onClose: () => void; onDone: () => void }) {
   const [form] = Form.useForm();
+  const sheetType = p.asset.type === "workflow" || p.asset.type === "skill" ? p.asset.type : null;
+  const [sheetProblem, setSheetProblem] = useState<string | null>(t("请填写确认单"));
   const act = useAction();
   const schema = SPEC_TEMPLATES[p.asset.type]?.schema;
+  const specItem = (
+    <Form.Item name="spec" rules={[{ required: true }, jsonRule]}
+      label={schema ? t("Spec（JSON，按 docs/specs/{0}.schema.json 校验）", [schema]) : t("Spec（JSON）")}>
+      <JsonInput rows={18} />
+    </Form.Item>
+  );
   return (
-    <Modal open={p.open} title={t("新建版本")} width={760} onCancel={p.onClose} onOk={() => form.submit()} destroyOnClose>
+    <Modal open={p.open} title={t("新建版本")} width={760} onCancel={p.onClose} onOk={() => form.submit()}
+      okButtonProps={{ disabled: sheetType !== null && sheetProblem !== null }} destroyOnClose>
       {(p.asset.type === "tool" || p.asset.type === "workflow") && (
         <Alert type="info" showIcon style={{ marginBottom: 12 }}
           message={t("发布（灰度 / 全量）时出口 exposure 包含 mcp，即自动经数据面 /mcp 暴露为 MCP 工具，无需额外配置。")} />
       )}
       {p.asset.type === "workflow" && (
         <Alert type="warning" showIcon style={{ marginBottom: 12 }}
-          message={t("写操作垂直 Agent：写 Tool 须 risk_level=write、confirm_policy 与补偿；DSL 写节点须 compensation_ref 或 irreversible，且路径上须有 human_task。")} />
+          message={t("写操作垂直 Agent：写 Tool 须 risk_level=write、confirm_policy 与补偿；DSL 写节点须 compensation 或 irreversible，且路径上须有 human_task。")} />
       )}
       {p.asset.type === "skill" && (
         <Alert type="info" showIcon style={{ marginBottom: 12 }}
@@ -338,10 +477,15 @@ function NewVersion(p: { asset: Asset; open: boolean; onClose: () => void; onDon
           if (r) { p.onClose(); p.onDone(); }
         }}>
         <Form.Item name="semver" label={t("版本号")} rules={[{ required: true, pattern: /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/, message: t("语义化版本，如 1.2.0") }]}><Input /></Form.Item>
-        <Form.Item name="spec" rules={[{ required: true }, jsonRule]}
-          label={schema ? t("Spec（JSON，按 docs/specs/{0}.schema.json 校验）", [schema]) : t("Spec（JSON）")}>
-          <JsonInput rows={18} />
-        </Form.Item>
+        {sheetType && (
+          <ConfirmSheet type={sheetType} onChange={(spec, problem) => {
+            setSheetProblem(problem);
+            form.setFieldValue("spec", JSON.stringify(spec ?? {}, null, 2));
+          }} />
+        )}
+        {sheetType ? (
+          <Collapse ghost items={[{ key: "json", label: t("高级：直接编辑 Spec JSON（一般不用）"), forceRender: true, children: specItem }]} />
+        ) : specItem}
       </Form>
     </Modal>
   );

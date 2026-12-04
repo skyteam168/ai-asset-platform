@@ -94,12 +94,20 @@ def build_manual_drafts(
             desc = f"{desc}（简易接入向导登记的只读/写操作草稿）".strip()
             warnings.append(f"{op_name}: 描述过短，已补齐占位说明")
         cap = f"{domain}.{system}.{op_name}"
+        arg_names = [str(k) for k in query]
+        input_schema: dict[str, Any] = {"type": "object", "properties": {}, "additionalProperties": True}
+        if arg_names:
+            input_schema = {
+                "type": "object",
+                "properties": {name: {"type": "string"} for name in arg_names},
+                "required": arg_names,
+            }
         tool: dict[str, Any] = {
             "capability_id": cap,
             "domain": domain,
             "name": (title or op_name)[:64],
             "description": desc[:2000],
-            "input_schema": {"type": "object", "properties": {}, "additionalProperties": True},
+            "input_schema": input_schema,
             "output_schema": {"type": "object"},
             "connector_ref": {"connector": connector_name, "operation": op_name},
             "risk_level": "read" if mode == "read" else "write",

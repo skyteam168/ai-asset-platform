@@ -164,3 +164,25 @@ async def test_manual_import_preview_and_persist(db: Database, seeded: Seed, php
         assert persisted["connector_instance_id"]
         assert len(persisted["drafts"]) == 1
         assert persisted["drafts"][0]["state"] == "draft"
+
+
+def test_manual_query_params_become_input_fields() -> None:
+    """向导里的「名称=值」要变成 Tool 入参，而不是让运维再写一份 JSON Schema。"""
+    _config, tools, _warnings = manual_imp.build_manual_drafts(
+        connector_name="shoe_easy",
+        domain="production",
+        system="shoe_mes",
+        operations=[
+            {
+                "operation": "mp_daily_report",
+                "method": "GET",
+                "path": "/api/report",
+                "query": {"ckno": "{{ args.ckno }}"},
+                "title": "产量日报",
+                "description": "按车间查询当日产量，只读。",
+            }
+        ],
+    )
+    schema = tools[0]["input_schema"]
+    assert "ckno" in schema["properties"]
+    assert schema["required"] == ["ckno"]
