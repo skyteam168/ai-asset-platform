@@ -58,6 +58,9 @@ services:
 
   control-plane:
     image: aip:pilot
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
     environment: &app
       AIP_ENV: dev
       AIP_SERVICE_AUTH_MODE: both
