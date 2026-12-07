@@ -1,4 +1,4 @@
-import { Alert, Badge, Button, Descriptions, Drawer, Form, Input, Modal, Radio, Space, Tabs, Tag, Typography } from "antd";
+import { Alert, Badge, Button, Descriptions, Drawer, Form, Input, InputNumber, Modal, Radio, Space, Tabs, Tag, Typography } from "antd";
 import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { get, post, type Page } from "../api";
@@ -272,10 +272,14 @@ function DecideModal({ approval, onClose, onDone }: { approval: Approval | null;
     <Modal open={Boolean(approval)} title={approval ? `${KIND_LABEL[approval.kind] ?? approval.kind} · ${approval.subject}` : ""}
       onCancel={onClose} onOk={() => form.submit()} destroyOnClose>
       <Form form={form} layout="vertical" preserve={false}
-        initialValues={{ decision: "approve", comment: "", results: g5 ? JSON.stringify({ accuracy: 0.97, latency_ms: 1200 }, null, 2) : "" }}
+        initialValues={{ decision: "approve", comment: "", accuracy: 0.95, latency_ms: 8000 }}
         onFinish={async (v) => {
           if (!approval) return;
-          const body = { decision: v.decision, comment: v.comment, results: g5 && v.results ? parseJson(v.results) : undefined };
+          const body = {
+            decision: v.decision,
+            comment: v.comment,
+            results: g5 && v.decision === "approve" ? { accuracy: v.accuracy, latency_ms: v.latency_ms } : undefined,
+          };
           const r = await act(() => post<{ status: string }>(`/approvals/${approval.id}/decide`, body), t("已提交"));
           if (r) { onClose(); onDone(); }
         }}>
@@ -295,9 +299,14 @@ function DecideModal({ approval, onClose, onDone }: { approval: Approval | null;
           <Radio.Group options={[{ value: "approve", label: t("通过") }, { value: "reject", label: t("驳回") }]} />
         </Form.Item>
         {g5 && decision === "approve" && (
-          <Form.Item name="results" label={t("验收实测结果（JSON，按验收单逐项填写，签字后入证据）")} rules={[{ required: true }, jsonRule]}>
-            <JsonInput rows={5} />
-          </Form.Item>
+          <Space wrap align="start">
+            <Form.Item name="accuracy" label={t("准确率（0 到 1）")} rules={[{ required: true }]}>
+              <InputNumber min={0} max={1} step={0.01} style={{ width: 160 }} />
+            </Form.Item>
+            <Form.Item name="latency_ms" label={t("耗时（毫秒）")} rules={[{ required: true }]}>
+              <InputNumber min={0} step={100} style={{ width: 160 }} />
+            </Form.Item>
+          </Space>
         )}
         <Form.Item name="comment" label={t("意见")} rules={decision === "reject" ? [{ required: true, message: t("驳回需写明理由") }] : []}>
           <Input.TextArea rows={3} />

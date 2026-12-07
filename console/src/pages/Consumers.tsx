@@ -1,26 +1,56 @@
-import { Alert, Button, Descriptions, Drawer, Form, Input, InputNumber, Modal, Select, Space, Tabs, Tag, Typography } from "antd";
-import { useState } from "react";
-import { del, get, post, put, type Page } from "../api";
+import { Alert, Button, Card, Descriptions, Drawer, Form, Input, InputNumber, Modal, Segmented, Select, Space, Statistic, Tabs, Tag, Typography } from "antd";
+import { useMemo, useState } from "react";
+import { del, get, post, put, query, type Page } from "../api";
 import { useAuth } from "../auth";
-import { Clearance, JsonInput, jsonRule, JsonView, matches, OrgName, PageCard, PAGINATION, parseJson, Toolbar, useOrgs } from "../components";
+import { Clearance, JsonInput, jsonRule, JsonView, matches, OrgName, PageCard, PAGINATION, parseJson, StateTag, Toolbar, useOrgs } from "../components";
 import { ListTable } from "../ListTable";
 import { useAction, useLoad } from "../hooks";
-import type { Binding, Consumer, CredentialMeta, User } from "../types";
+import type { Asset, Binding, Consumer, CredentialMeta, Grant, User } from "../types";
 import { t } from "../i18n";
 
 const POLICY_LABEL = { strict: t("严格绑定"), by_employee_no: t("按工号匹配"), app_only: t("仅应用身份") };
 
+interface UsageRow {
+  day: string;
+  company_id: string;
+  consumer_id: string | null;
+  capability_id: string | null;
+  calls: number;
+  failed: number;
+  writes: number;
+}
+
+function sumUsage(rows: UsageRow[]) {
+  return rows.reduce(
+    (acc, row) => ({ calls: acc.calls + row.calls, failed: acc.failed + row.failed, writes: acc.writes + row.writes }),
+    { calls: 0, failed: 0, writes: 0 },
+  );
+}
+
 export function ConsumersPage() {
   const { has } = useAuth();
   const consumers = useLoad(() => get<Page<Consumer>>("/consumers"), []);
+  const week = useLoad(() => get<{ items: UsageRow[] }>(`/usage${query({ days: 7 })}`), []);
   const [open, setOpen] = useState(false);
   const [detail, setDetail] = useState<Consumer | null>(null);
   const [kw, setKw] = useState("");
+  const weekByConsumer = useMemo(() => {
+    const map = new Map<string, { calls: number; failed: number }>();
+    for (const row of week.data?.items ?? []) {
+      if (!row.consumer_id) continue;
+      const cur = map.get(row.consumer_id) ?? { calls: 0, failed: 0 };
+      cur.calls += row.calls;
+      cur.failed += row.failed;
+      map.set(row.consumer_id, cur);
+    }
+    return map;
+  }, [week.data]);
   return (
     <PageCard>
       <Toolbar placeholder={t("client_id / 联系人")} onSearch={setKw}
         actions={has("platform_admin") && <Button onClick={() => setOpen(true)}>{t("注册消费方")}</Button>} />
       {consumers.error && <Alert type="error" message={consumers.error} />}
+      {week.error && <Alert type="error" message={week.error} style={{ marginBottom: 12 }} />}
       <ListTable<Consumer> pagination={PAGINATION} rowKey="id" loading={consumers.loading} dataSource={(consumers.data?.items ?? []).filter((c) => matches(c, kw, ["client_id"]))}
         onRow={(r) => ({ onClick: () => setDetail(r), style: { cursor: "pointer" } })}
         columns={[
@@ -32,6 +62,17 @@ export function ConsumersPage() {
             title: t("每日调用配额"),
             key: "quota",
             render: (_: unknown, c: Consumer) => c.quota?.daily_calls != null ? c.quota.daily_calls.toLocaleString() : t("无限制"),
+          },
+          {
+            title: t("近 7 日调用"),
+            key: "week",
+            render: (_: unknown, c: Consumer) => {
+              const row = weekByConsumer.get(c.id);
+              if (!row) return 0;
+              return row.failed
+                ? <span>{row.calls} <Typography.Text type="danger">({row.failed})</Typography.Text></span>
+                : row.calls;
+            },
           },
           { title: t("状态"), dataIndex: "status", render: (v) => <Tag color={v === "active" ? "green" : "red"}>{v}</Tag> },
         ]} />
@@ -67,7 +108,7 @@ function NewConsumer(p: { open: boolean; onClose: () => void; onDone: () => void
 
 function ConsumerDrawer({ consumer, onClose }: { consumer: Consumer | null; onClose: () => void }) {
   return (
-    <Drawer open={Boolean(consumer)} width={760} title={consumer?.client_id} onClose={onClose} destroyOnClose>
+    <Drawer open={Boolean(consumer)} width={920} title={consumer?.client_id} onClose={onClose} destroyOnClose>
       {consumer && (
         <>
           <Descriptions size="small" column={2} bordered>
@@ -75,16 +116,110 @@ function ConsumerDrawer({ consumer, onClose }: { consumer: Consumer | null; onCl
             <Descriptions.Item label={t("绑定策略")}>{POLICY_LABEL[consumer.bind_policy]}</Descriptions.Item>
           </Descriptions>
           <Tabs style={{ marginTop: 12 }} items={[
+            { key: "monitor", label: t("调用监测"), children: <CallMonitor consumer={consumer} /> },
+            { key: "creds", label: t("凭据与公钥"), children: <Credentials consumer={consumer} /> },
             { key: "bindings", label: t("用户绑定"), children: <Bindings consumer={consumer} /> },
             { key: "profiles", label: t("Agent Profile"), children: <AgentProfiles consumer={consumer} /> },
-            { key: "creds", label: t("凭据与公钥"), children: <Credentials consumer={consumer} /> },
-            { key: "quota", label: t("配额"), children: <QuotaTab consumer={consumer} onDone={() => {/* consumers.reload called via prop not needed here */}} /> },
             { key: "webhooks", label: t("Webhook"), children: <Webhooks consumer={consumer} /> },
             { key: "debug", label: t("断言调试器"), children: <AssertionDebugger consumer={consumer} /> },
           ]} />
         </>
       )}
     </Drawer>
+  );
+}
+
+function CallMonitor({ consumer }: { consumer: Consumer }) {
+  const [days, setDays] = useState(7);
+  const usage = useLoad(() => get<{ items: UsageRow[] }>(`/usage${query({ days })}`), [days, consumer.id]);
+  const grants = useLoad(() => get<Page<Grant>>("/grants"), [consumer.id]);
+  const assets = useLoad(() => get<Page<Asset>>("/assets"), []);
+  const rows = (usage.data?.items ?? []).filter((row) => row.consumer_id === consumer.id);
+  const total = sumUsage(rows);
+  const rate = total.calls ? Math.round((total.failed / total.calls) * 100) : 0;
+  const byCapability = useMemo(() => {
+    const map = new Map<string, { capability_id: string; calls: number; failed: number; writes: number }>();
+    for (const row of rows) {
+      const key = row.capability_id ?? "-";
+      const cur = map.get(key) ?? { capability_id: key, calls: 0, failed: 0, writes: 0 };
+      cur.calls += row.calls;
+      cur.failed += row.failed;
+      cur.writes += row.writes;
+      map.set(key, cur);
+    }
+    return [...map.values()].sort((a, b) => b.calls - a.calls);
+  }, [rows]);
+  const assetName = (id: string) => assets.data?.items.find((asset) => asset.id === id)?.name ?? id.slice(0, 8);
+  const mine = (grants.data?.items ?? []).filter((grant) => grant.grantee_type === "consumer" && grant.grantee_id === consumer.id);
+  return (
+    <Space direction="vertical" size={16} style={{ width: "100%" }}>
+      <Space wrap>
+        <Typography.Text>{t("近 {0} 日", [days])}</Typography.Text>
+        <Segmented
+          value={days}
+          onChange={(value) => setDays(Number(value))}
+          options={[7, 14, 30].map((day) => ({ value: day, label: String(day) }))}
+        />
+      </Space>
+      {usage.error && <Alert type="error" message={usage.error} />}
+      <Space wrap>
+        <Card size="small"><Statistic title={t("调用次数")} value={total.calls} /></Card>
+        <Card size="small"><Statistic title={t("失败次数")} value={total.failed} /></Card>
+        <Card size="small"><Statistic title={t("失败率")} value={rate} suffix="%" /></Card>
+        <Card size="small"><Statistic title={t("写操作")} value={total.writes} /></Card>
+        <Card size="small">
+          <Statistic
+            title={t("每日调用上限")}
+            value={consumer.quota?.daily_calls ?? t("无限制")}
+          />
+        </Card>
+      </Space>
+      <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
+        {t("来自审计里的工具调用，按自然日汇总。")}
+      </Typography.Paragraph>
+      <div>
+        <Typography.Text strong>{t("按能力")}</Typography.Text>
+        <ListTable
+          pagination={PAGINATION}
+          rowKey="capability_id"
+          loading={usage.loading}
+          dataSource={byCapability}
+          locale={{ emptyText: t("这段时间没有调用") }}
+          columns={[
+            { title: t("能力"), dataIndex: "capability_id", render: (value: string) => <Typography.Text code>{value}</Typography.Text> },
+            { title: t("调用"), dataIndex: "calls" },
+            { title: t("失败"), dataIndex: "failed", render: (value: number) => (value ? <Typography.Text type="danger">{value}</Typography.Text> : 0) },
+            { title: t("写操作"), dataIndex: "writes" },
+          ]}
+        />
+      </div>
+      <div>
+        <Typography.Text strong>{t("限额")}</Typography.Text>
+        <QuotaTab consumer={consumer} />
+      </div>
+      <div>
+        <Typography.Text strong>{t("已授权能力")}</Typography.Text>
+        {grants.error && <Alert type="error" message={grants.error} />}
+        <ListTable<Grant>
+          pagination={PAGINATION}
+          rowKey="id"
+          loading={grants.loading}
+          dataSource={mine}
+          locale={{ emptyText: t("还没有授权") }}
+          columns={[
+            { title: t("能力"), dataIndex: "asset_id", render: (value: string) => assetName(value) },
+            { title: t("环境"), dataIndex: "env" },
+            { title: t("到期"), dataIndex: "expires_at", render: (value: string) => value.slice(0, 10) },
+            { title: t("状态"), dataIndex: "status", render: (value: string) => <StateTag state={value} /> },
+          ]}
+        />
+      </div>
+      <Alert
+        type="info"
+        showIcon
+        message={t("密钥的签发和吊销在「凭据与公钥」。保存限额后，超出每日上限的调用会被拒绝。")}
+      />
+    </Space>
   );
 }
 
@@ -259,7 +394,7 @@ function Credentials({ consumer }: { consumer: Consumer }) {
   );
 }
 
-function QuotaTab({ consumer }: { consumer: Consumer; onDone: () => void }) {
+function QuotaTab({ consumer }: { consumer: Consumer }) {
   const [form] = Form.useForm();
   const act = useAction();
   return (

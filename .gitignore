@@ -9,4 +9,5 @@ __pycache__/
 /out/
 node_modules/
 .aip-data/
+pilot-data/
 console/dist/

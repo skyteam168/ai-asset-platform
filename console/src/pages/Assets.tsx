@@ -385,7 +385,9 @@ function ConfirmSheet({ type, onChange }: {
             message={t("还没有已发布的 Tool。先让 Tool 走完审批并发布（approved 及以后），这里才能选。")} />
         )}
         {nameField}
-        {descField}
+        <Form.Item label={t("说明")} extra={t("用一句话说明这个技能做什么。版本创建后，在 Skill 包页把这句话填进场景，再生成正文。")}>
+          <Input value={description} placeholder={t("例如：按车间查询当天产量")} onChange={(e) => setDescription(e.target.value)} />
+        </Form.Item>
         <Form.Item label={t("用到的 Tool")}>
           <Select mode="multiple" value={skillTools} options={toolOptions} placeholder={t("选择已发布的 Tool")}
             onChange={(v: string[]) => setSkillTools(v)} />
@@ -440,7 +442,9 @@ function ConfirmSheet({ type, onChange }: {
         { title: t("写入"), description: writeRef ?? t("未选") },
         { title: t("完成"), description: compRef ? t("失败时用 {0} 撤销", [compRef]) : t("不可撤销，须审批") },
       ]} style={{ margin: "8px 0 12px" }} />
-      <Alert type={problem ? "warning" : "success"} showIcon message={problem ?? t("确认单已完整，可以创建版本")} />
+      {spec && <WorkflowFlowPreview spec={spec} />}
+      <Alert type={problem ? "warning" : "success"} showIcon style={{ marginTop: 12 }}
+        message={problem ?? t("确认单已完整。看过上面的流程后再创建版本。")} />
     </Space>
   );
 }

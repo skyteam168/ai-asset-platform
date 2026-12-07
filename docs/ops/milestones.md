@@ -1779,3 +1779,16 @@ isk/schemas.py、webhook/schemas.py、skill/schemas.py |
 | --- | --- |
 | 不做 | 浏览器代登爬全站；拖拽编辑画布（仍须 ADR）；换 Temporal/n8n 引擎 |
 
+### H61 数据库编写台（看表、标语义、试跑、定稿）— 2026-12-05
+
+| 验收项 | 结果 | 证据 |
+| --- | --- | --- |
+| 读取 information_schema，刷新后保留列语义 | 通过 | `tests/test_sql_catalog.py::test_refresh_catalog_keeps_column_notes` |
+| 参数行生成 param_schema，试跑真实参数，定稿 Tool 草稿 | 通过 | `test_template_from_param_rows_promotes_tool` |
+| 控制台：表字段、参数行、样例表，不再手写 JSON Schema | 通过 | `ConnectorInstances.tsx` SQL 抽屉；en/vi |
+
+| 部分 | 内容 |
+| --- | --- |
+| 模块 | `conn.sql_catalog_column`；`sql_catalog.py`；`promoteSqlTemplate` |
+| 不做 | 运行时自然语言查库；整库自动生成 Tool；SQL 写库；按部门各挂 MCP；中文起草 SQL（下一步） |
+

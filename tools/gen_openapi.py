@@ -1347,6 +1347,13 @@ def control_plane() -> dict[str, Any]:
                                 "title": SN,
                                 "description": SN,
                                 "query": {"type": "object", "additionalProperties": S},
+                                "approver_role": {
+                                    "type": ["string", "null"],
+                                    "enum": ["business_owner", "data_owner"],
+                                },
+                                "compensation_ref": SN,
+                                "data_classification": {"type": ["integer", "null"], "minimum": 1, "maximum": 4},
+                                "pii": {"type": "boolean", "default": False},
                             },
                             ["operation", "path"],
                         ),
@@ -2278,6 +2285,45 @@ def control_plane() -> dict[str, Any]:
                 "activateSqlTemplate",
                 "connection",
                 "激活 SQL 只读模板（含 EXPLAIN 成本门）",
+                res={"type": "object"},
+                params=["Id"],
+            )
+        },
+        f"{A}/sql-templates/{{id}}/promote": {
+            "post": op(
+                "promoteSqlTemplate",
+                "connection",
+                "把认过的 SQL 模板定稿成只读 Tool 草稿",
+                req={"type": "object"},
+                res={"type": "object"},
+                code="201",
+                params=["Id"],
+            )
+        },
+        f"{A}/connector-instances/{{id}}/sql-catalog/refresh": {
+            "post": op(
+                "refreshSqlCatalog",
+                "connection",
+                "从只读库读取表字段快照",
+                res={"type": "object"},
+                params=["Id"],
+            )
+        },
+        f"{A}/connector-instances/{{id}}/sql-catalog": {
+            "get": op(
+                "listSqlCatalog",
+                "connection",
+                "列出已读取的表字段与列语义",
+                res={"type": "object"},
+                params=["Id"],
+            )
+        },
+        f"{A}/sql-catalog/{{id}}": {
+            "put": op(
+                "updateSqlColumnNote",
+                "connection",
+                "更新列的业务名、可否作条件、是否敏感",
+                req={"type": "object"},
                 res={"type": "object"},
                 params=["Id"],
             )

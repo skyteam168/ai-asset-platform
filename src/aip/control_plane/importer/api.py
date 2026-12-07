@@ -75,6 +75,10 @@ class ManualOpIn(BaseModel):
     title: str | None = Field(default=None, max_length=128)
     description: str | None = Field(default=None, max_length=2000)
     query: dict[str, str] = Field(default_factory=dict)
+    approver_role: str | None = Field(default=None, pattern=r"^(business_owner|data_owner)$")
+    compensation_ref: str | None = Field(default=None, pattern=r"^[a-z0-9_.]+@\d+\.\d+\.\d+$")
+    data_classification: int | None = Field(default=None, ge=1, le=4)
+    pii: bool = False
 
 
 class ManualImportIn(BaseModel):

@@ -186,3 +186,54 @@ def test_manual_query_params_become_input_fields() -> None:
     schema = tools[0]["input_schema"]
     assert "ckno" in schema["properties"]
     assert schema["required"] == ["ckno"]
+
+
+def test_manual_write_answers_become_approval_and_compensation() -> None:
+    """三句问答：会改数据、用哪个 Tool 撤、谁审批。撤不了则标不可撤销。"""
+    _config, compensated, _warnings = manual_imp.build_manual_drafts(
+        connector_name="shoe_easy",
+        domain="production",
+        system="shoe_mes",
+        operations=[
+            {
+                "operation": "close_order",
+                "method": "POST",
+                "path": "/api/orders/close",
+                "mode": "write",
+                "approver_role": "business_owner",
+                "compensation_ref": "production.shoe_mes.reopen_order@1.0.0",
+                "title": "关闭工单",
+                "description": "关闭一张已完工单，失败时用重开接口撤回。",
+            }
+        ],
+    )
+    tool = compensated[0]
+    assert tool["risk_level"] == "write"
+    assert tool["confirm_policy"] == "approval"
+    assert tool["approver_role"] == "business_owner"
+    assert tool["recovery"] == "compensate"
+    assert tool["compensation_ref"] == "production.shoe_mes.reopen_order@1.0.0"
+
+    _config, irreversible, _warnings = manual_imp.build_manual_drafts(
+        connector_name="shoe_easy",
+        domain="production",
+        system="shoe_mes",
+        operations=[
+            {
+                "operation": "scrap_order",
+                "method": "POST",
+                "path": "/api/orders/scrap",
+                "mode": "write",
+                "approver_role": "data_owner",
+                "pii": True,
+                "data_classification": 3,
+                "title": "报废工单",
+                "description": "报废后不能自动撤回，必须人工审批。",
+            }
+        ],
+    )
+    plain = irreversible[0]
+    assert plain["irreversible"] is True
+    assert plain["recovery"] == "manual"
+    assert plain["data_classification"] == 3
+    assert plain["pii_fields"] == ["response"]

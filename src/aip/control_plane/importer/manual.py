@@ -31,6 +31,16 @@ def _normalize_auth(auth: dict[str, Any] | None) -> dict[str, Any] | None:
     return dict(auth)
 
 
+def _classification(raw: dict[str, Any]) -> int:
+    value = raw.get("data_classification")
+    if value is None:
+        return 2
+    level = int(value)
+    if level not in (1, 2, 3, 4):
+        raise PlatformError(ErrorCode.INVALID_ARGUMENT, "密级须为 1 到 4")
+    return level
+
+
 def build_manual_drafts(
     *,
     connector_name: str,
@@ -112,16 +122,29 @@ def build_manual_drafts(
             "connector_ref": {"connector": connector_name, "operation": op_name},
             "risk_level": "read" if mode == "read" else "write",
             "timeout": {"connect_ms": 2000, "read_ms": 8000, "deadline_ms": 12000},
-            "data_classification": 2,
+            "data_classification": _classification(raw),
             "identity_mode": "service_account",
             "confirm_policy": "auto",
             "app_identity_allowed": True,
         }
+        if raw.get("pii"):
+            names = [str(k) for k in query] or ["response"]
+            tool["pii_fields"] = names
         if tool["risk_level"] == "write":
             tool["idempotency"] = {"idempotent": True}
             tool["recovery"] = "manual"
             tool["reconcile"] = {"operation": op_name, "by": "idempotency_key"}
             tool["app_identity_allowed"] = False
+            role = str(raw.get("approver_role") or "").strip()
+            if role:
+                tool["confirm_policy"] = "approval"
+                tool["approver_role"] = role
+                comp = str(raw.get("compensation_ref") or "").strip()
+                if comp:
+                    tool["recovery"] = "compensate"
+                    tool["compensation_ref"] = comp
+                else:
+                    tool["irreversible"] = True
         tools.append(tool)
 
     config: dict[str, Any] = {"operations": conn_ops}

@@ -24,9 +24,14 @@ const OrgContext = createContext<Orgs>({ list: [], byId: new Map(), companies: [
 export function OrgProvider({ children }: { children: ReactNode }) {
   const { data, reload } = useLoad(() => get<Page<OrgUnit>>("/orgs"), []);
   const value = useMemo<Orgs>(() => {
-    const list = data?.items ?? [];
-    return { list, byId: new Map(list.map((o) => [o.id, o])), companies: list.filter((o) => o.type === "company"),
-      reload };
+    const all = data?.items ?? [];
+    const list = all.filter((o) => o.status !== "disabled");
+    return {
+      list,
+      byId: new Map(all.map((o) => [o.id, o])),
+      companies: list.filter((o) => o.type === "company"),
+      reload,
+    };
   }, [data, reload]);
   return <OrgContext.Provider value={value}>{children}</OrgContext.Provider>;
 }

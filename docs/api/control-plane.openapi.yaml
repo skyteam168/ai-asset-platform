@@ -2188,6 +2188,86 @@ paths:
           $ref: '#/components/responses/Problem'
       parameters:
       - $ref: '#/components/parameters/Id'
+  /api/v1/sql-templates/{id}/promote:
+    post:
+      operationId: promoteSqlTemplate
+      tags:
+      - connection
+      summary: 把认过的 SQL 模板定稿成只读 Tool 草稿
+      responses:
+        '201':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+        default:
+          $ref: '#/components/responses/Problem'
+      parameters:
+      - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+  /api/v1/connector-instances/{id}/sql-catalog/refresh:
+    post:
+      operationId: refreshSqlCatalog
+      tags:
+      - connection
+      summary: 从只读库读取表字段快照
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+        default:
+          $ref: '#/components/responses/Problem'
+      parameters:
+      - $ref: '#/components/parameters/Id'
+  /api/v1/connector-instances/{id}/sql-catalog:
+    get:
+      operationId: listSqlCatalog
+      tags:
+      - connection
+      summary: 列出已读取的表字段与列语义
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+        default:
+          $ref: '#/components/responses/Problem'
+      parameters:
+      - $ref: '#/components/parameters/Id'
+  /api/v1/sql-catalog/{id}:
+    put:
+      operationId: updateSqlColumnNote
+      tags:
+      - connection
+      summary: 更新列的业务名、可否作条件、是否敏感
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+        default:
+          $ref: '#/components/responses/Problem'
+      parameters:
+      - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
   /api/v1/connections/{id}/test:
     post:
       operationId: testConnection
@@ -6124,6 +6204,10 @@ components:
           format: date-time
         ceiling_id:
           type: string
+        company_id:
+          type: string
+        status:
+          type: string
       required:
       - asset_id
       - grantee_type
@@ -7057,6 +7141,26 @@ components:
                 type: object
                 additionalProperties:
                   type: string
+              approver_role:
+                type:
+                - string
+                - 'null'
+                enum:
+                - business_owner
+                - data_owner
+              compensation_ref:
+                type:
+                - string
+                - 'null'
+              data_classification:
+                type:
+                - integer
+                - 'null'
+                minimum: 1
+                maximum: 4
+              pii:
+                type: boolean
+                default: false
             required:
             - operation
             - path

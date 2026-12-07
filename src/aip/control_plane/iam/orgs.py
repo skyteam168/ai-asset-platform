@@ -167,6 +167,20 @@ async def create_org(
     return await get_org(conn, oid)
 
 
+async def rename_org(conn: AsyncConnection, actor: Actor, org_id: uuid.UUID, name: str) -> Org:
+    """只改显示名。编码、节点和授权关系保持不变。"""
+    actor.require(actor.has("platform_admin"), "只有平台管理员可以修改组织名称")
+    org = await get_org(conn, org_id)
+    cleaned = name.strip()
+    if not cleaned or len(cleaned) > 128:
+        raise PlatformError(ErrorCode.INVALID_ARGUMENT, "组织名称须为 1–128 个字符")
+    if org.name == cleaned:
+        return org
+    await conn.execute(update(t.org_unit).where(t.org_unit.c.id == org_id).values(name=cleaned))
+    await emit(conn, "org.renamed", org.company_id, org_id, actor.user_id, {"code": org.code})
+    return await get_org(conn, org_id)
+
+
 async def move_org(conn: AsyncConnection, actor: Actor, org_id: uuid.UUID, new_parent_id: uuid.UUID) -> Org:
     node = await get_org(conn, org_id)
     parent = await get_org(conn, new_parent_id)

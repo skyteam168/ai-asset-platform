@@ -1,0 +1,112 @@
+# 单机试点。在仓库根目录执行：docker compose -f deploy/docker-compose.pilot.yml up -d
+# 凭据、签名密钥和数据库转储放在仓库根的 pilot-data/，该目录已 gitignore，不要提交。
+name: aip-pilot
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: aip
+      POSTGRES_PASSWORD: aip-dev-only
+      POSTGRES_DB: aip
+    ports: ["127.0.0.1:55432:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aip -d aip"]
+      interval: 2s
+      retries: 30
+    restart: unless-stopped
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 2s
+      retries: 30
+    restart: unless-stopped
+
+  openbao:
+    image: openbao/openbao:2.4.1
+    command: ["server", "-dev", "-dev-root-token-id=aip-dev-root-token", "-dev-listen-address=0.0.0.0:8200"]
+    cap_add: ["IPC_LOCK"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8200/v1/sys/health"]
+      interval: 2s
+      retries: 30
+    restart: unless-stopped
+
+  openbao-seed:
+    image: aip:pilot
+    depends_on:
+      openbao:
+        condition: service_healthy
+    volumes:
+      - ../pilot-data/openbao-kv.backup.json:/secrets.json:ro
+      - ./pilot/seed-openbao.py:/seed.py:ro
+    command: ["python", "-u", "/seed.py"]
+    restart: unless-stopped
+
+  opa:
+    image: openpolicyagent/opa:1.10.0
+    command: ["run", "--server", "--addr=0.0.0.0:8181", "--log-level=info"]
+    restart: unless-stopped
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:3.97
+    command: ["server", "-s3", "-dir=/data", "-ip.bind=0.0.0.0"]
+    volumes: ["s3data:/data"]
+    restart: unless-stopped
+
+  control-plane:
+    image: aip:pilot
+    environment: &app
+      AIP_ENV: dev
+      AIP_SERVICE_AUTH_MODE: both
+      AIP_RUNTIME_MODE: sandbox
+      AIP_DATABASE_URL: postgresql+asyncpg://aip:aip-dev-only@postgres:5432/aip
+      AIP_APP_DATABASE_URL: postgresql+asyncpg://aip_app:aip-app-dev-only@postgres:5432/aip
+      AIP_AUDIT_DATABASE_URL: postgresql+asyncpg://aip_app:aip-app-dev-only@postgres:5432/aip
+      AIP_RUNTIME_DATABASE_URL: postgresql+asyncpg://aip_app:aip-app-dev-only@postgres:5432/aip
+      AIP_VALKEY_URL: redis://valkey:6379/0
+      AIP_OPENBAO_ADDR: http://openbao:8200
+      AIP_OPENBAO_TOKEN: aip-dev-root-token
+      AIP_OPA_URL: http://opa:8181
+      AIP_S3_ENDPOINT: http://seaweedfs:8333
+      AIP_S3_ACCESS_KEY: aip
+      AIP_S3_SECRET_KEY: aip-dev-only
+      AIP_CONTROL_PLANE_URL: http://control-plane:8080
+      AIP_DATA_PLANE_URL: http://data-plane:8080
+      AIP_PUBLIC_BASE_URL: http://10.10.130.170:18081
+    volumes:
+      - ../pilot-data/dev-signing-key.pem:/run/signing.pem:ro
+      - ./pilot/start-control.sh:/pilot/start-control.sh:ro
+      - cpdata:/var/lib/aip
+    entrypoint: ["sh", "/pilot/start-control.sh"]
+    ports: ["18081:8080"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      openbao:
+        condition: service_healthy
+    restart: unless-stopped
+
+  data-plane:
+    image: aip:pilot
+    environment: *app
+    volumes:
+      - ../pilot-data/dev-signing-key.pem:/run/signing.pem:ro
+      - ./pilot/start-data.sh:/pilot/start-data.sh:ro
+      - dpdata:/var/lib/aip
+    entrypoint: ["sh", "/pilot/start-data.sh"]
+    ports: ["18082:8080"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      openbao:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  s3data:
+  cpdata:
+  dpdata:

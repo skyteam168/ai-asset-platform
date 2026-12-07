@@ -3,13 +3,17 @@ import {
   Alert, Button, DatePicker, Form, Input, Radio, Select, Space, Steps, Table, Tag, Typography,
 } from "antd";
 import dayjs from "dayjs";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { get, post, put, type Page } from "../api";
+import { useAuth } from "../auth";
 import { JsonView, PageCard, useOrgs } from "../components";
 import { useAction, useLoad } from "../hooks";
 import { t } from "../i18n";
-import type { Connection, Consumer } from "../types";
+import type { Asset, Ceiling, Connection, Consumer, Grant } from "../types";
+import { publishedToolRef } from "./confirmSheet";
+import { inferSuccessWhen, sampleHasPii } from "./responseHints";
+import { alreadyGranted, coveringCeiling, rememberedConsumer, rememberConsumer } from "./shelfReuse";
 
 interface OpRow {
   key: string;
@@ -21,6 +25,12 @@ interface OpRow {
   title?: string;
   description?: string;
   params: Record<string, string>;
+  mode: "read" | "write";
+  approverRole?: string;
+  compensationRef?: string | null;
+  /** null 表示点测后发现疑似个人信息，必须由人选择。 */
+  pii: boolean | null;
+  classification: number;
   selected: boolean;
   /** 点测是否通过；未点测为 undefined，改了参数会清空。 */
   passed?: boolean;
@@ -107,6 +117,7 @@ function toIdent(raw: string, fallback: string): string {
 
 export function EasyConnectPage() {
   const { companies } = useOrgs();
+  const { has } = useAuth();
   const act = useAction();
   const existing = useLoad(() => get<Page<Connection>>("/connections"), []);
   const consumers = useLoad(() => get<Page<Consumer>>("/consumers"), []);
@@ -117,6 +128,7 @@ export function EasyConnectPage() {
   const [checksReady, setChecksReady] = useState(false);
   const [consumerId, setConsumerId] = useState<string | undefined>();
   const [connForm] = Form.useForm();
+  const envWatch = Form.useWatch("env", connForm) as string | undefined;
   const [authForm] = Form.useForm();
   const [connectionId, setConnectionId] = useState<string | null>(null);
   const [useExisting, setUseExisting] = useState(false);
@@ -129,8 +141,21 @@ export function EasyConnectPage() {
   const [aiModel, setAiModel] = useState("");
   const [aiBusy, setAiBusy] = useState(false);
   const [aiNote, setAiNote] = useState<string | null>(null);
+  const [tryQueue, setTryQueue] = useState<string[]>([]);
+  const trying = useRef(false);
+  const [piiAck, setPiiAck] = useState(false);
+  const [classLevel, setClassLevel] = useState(2);
+  const published = useLoad(() => get<Page<Asset>>("/assets"), []);
+  const changesData = Form.useWatch("changes_data", opForm) as string | undefined;
   const [result, setResult] = useState<DraftOut | null>(null);
   const scheme = Form.useWatch("scheme", connForm) as string | undefined;
+
+  useEffect(() => {
+    if (!connectionId || consumerId) return;
+    const remembered = rememberedConsumer(connectionId);
+    const known = (consumers.data?.items ?? []).some((c) => c.id === remembered);
+    if (remembered && known) setConsumerId(remembered);
+  }, [connectionId, consumerId, consumers.data]);
   const exception = scheme === "http";
 
   const connectorConfig = useMemo(
@@ -140,7 +165,7 @@ export function EasyConnectPage() {
         const query = queryTemplate(o.params);
         return {
           operation: o.operation,
-          mode: "read",
+          mode: o.mode || "read",
           request: {
             method: o.method,
             path: o.path,
@@ -264,6 +289,11 @@ export function EasyConnectPage() {
         title: v.title,
         description: v.description,
         params: parseParams(v.params_text),
+        mode: v.changes_data === "write" ? "write" : "read",
+        approverRole: v.changes_data === "write" ? v.approver_role : undefined,
+        compensationRef: v.changes_data === "write" ? (v.compensation_ref || null) : null,
+        pii: null,
+        classification: 2,
         selected: false,
       },
     ]);
@@ -272,6 +302,13 @@ export function EasyConnectPage() {
 
   const tryOp = async (row: OpRow) => {
     if (!connectionId) return;
+    const env = String(connForm.getFieldValue("env") || "test");
+    if (row.mode === "write" && env !== "test" && env !== "sandbox") {
+      setOps((prev) => prev.map((o) => (
+        o.key === row.key ? { ...o, passed: false, selected: false, tryError: t("写操作只能在测试环境点测") } : o
+      )));
+      return;
+    }
     const out = await act(() => post<{ ok: boolean; sample?: unknown; item_count?: number }>(
       "/importer/try-operation",
       {
@@ -279,21 +316,39 @@ export function EasyConnectPage() {
         connector_config: connectorConfig,
         operation: row.operation,
         params: row.params,
-        allow_write: false,
+        allow_write: row.mode === "write",
       },
     ));
-    setOps((prev) => prev.map((o) => (
-      o.key === row.key
-        ? {
-          ...o,
-          sample: out ?? undefined,
-          passed: Boolean(out?.ok),
-          selected: Boolean(out?.ok),
-          tryError: out ? undefined : t("点测失败"),
-        }
-        : o
-    )));
+    setOps((prev) => prev.map((o) => {
+      if (o.key !== row.key) return o;
+      const ok = Boolean(out?.ok);
+      const hinted = ok ? inferSuccessWhen(out?.sample) : null;
+      return {
+        ...o,
+        sample: out ?? undefined,
+        passed: ok,
+        selected: ok,
+        success_when: o.success_when || hinted || undefined,
+        pii: o.pii != null ? o.pii : (ok ? (sampleHasPii(out?.sample) ? null : false) : o.pii),
+        tryError: out ? undefined : t("点测失败"),
+      };
+    }));
   };
+
+  useEffect(() => {
+    if (trying.current || tryQueue.length === 0) return;
+    const key = tryQueue[0];
+    const row = ops.find((o) => o.key === key);
+    if (!row || row.passed || Object.values(row.params).some((v) => !String(v).trim())) {
+      setTryQueue((q) => q.slice(1));
+      return;
+    }
+    trying.current = true;
+    void tryOp(row).finally(() => {
+      trying.current = false;
+      setTryQueue((q) => q.slice(1));
+    });
+  }, [tryQueue, ops]);
 
   /** 改了参数，之前的点测结果作废，必须重新点测通过才能勾选。 */
   const setParam = (key: string, name: string, value: string) => {
@@ -372,6 +427,9 @@ export function EasyConnectPage() {
         title: tool.name || opName,
         description: tool.description,
         params: Object.fromEntries(Object.keys(cfg.request.query ?? {}).map((k) => [k, ""])),
+        mode: "read",
+        pii: null,
+        classification: 2,
         selected: false,
       });
     }
@@ -380,13 +438,26 @@ export function EasyConnectPage() {
       return;
     }
     setOps((prev) => [...prev, ...rows]);
-    setAiNote(t("已列出 {0} 个只读候选（跳过 {1} 个写操作或需路径参数的接口）。请填参数、逐条点测，通过后才能勾选。", [String(rows.length), String(skipped)]));
+    setTryQueue(rows.filter((r) => Object.values(r.params).every((v) => String(v).trim())).map((r) => r.key));
+    setAiNote(t("已列出 {0} 个只读候选（跳过 {1} 个写操作或需路径参数的接口）。没有参数的会自动点测，有参数的填完后点「点测全部」。", [String(rows.length), String(skipped)]));
   };
 
   const persist = async () => {
     if (!connectionId) return;
     const selected = ops.filter((o) => o.selected);
     if (!selected.length) return;
+    if (selected.some((o) => o.pii == null)) {
+      setShelfMsg(t("点测结果里可能有个人信息。请先为每个已选接口选择「含」或「不含」。"));
+      return;
+    }
+    if (selected.some((o) => o.pii) && !piiAck) {
+      setShelfMsg(t("含个人信息的接口不走快速通道。请确认密级后再生成草稿。"));
+      return;
+    }
+    if (selected.some((o) => o.mode === "write" && !o.approverRole)) {
+      setShelfMsg(t("会改数据的接口要选审批人。"));
+      return;
+    }
     const sk = String(connForm.getFieldValue("system_key") || "system");
     const system = toIdent(sk, "system");
     const connector_name = toIdent(`${system}_easy`, "system_easy");
@@ -401,12 +472,16 @@ export function EasyConnectPage() {
         operation: o.operation,
         method: o.method,
         path: o.path,
-        mode: "read",
+        mode: o.mode,
         query: queryTemplate(o.params),
         success_when: o.success_when,
         data: o.data,
         title: o.title,
         description: o.description,
+        approver_role: o.mode === "write" ? o.approverRole : undefined,
+        compensation_ref: o.mode === "write" ? (o.compensationRef || undefined) : undefined,
+        data_classification: o.classification,
+        pii: Boolean(o.pii),
       })),
     };
     const r = await act(() => post<DraftOut>("/importer/manual", body), t("已生成 Tool 草稿"));
@@ -480,22 +555,32 @@ export function EasyConnectPage() {
     setShelfMsg(t("自动检查已通过，等待两位负责人审批。"));
   };
 
-  const giveToWorkbench = async (consumerId: string) => {
+  const giveToWorkbench = async (picked: string) => {
     const drafts = result?.drafts ?? [];
-    const consumer = (consumers.data?.items ?? []).find((c) => c.id === consumerId);
-    if (!consumer || !drafts.length) return;
-    const ceiling = await act(() => post<{ id: string }>("/grant-ceilings", {
-      company_id: consumer.company_id,
-      asset_set: { asset_ids: drafts.map((d) => d.asset_id) },
-      max_classification: 2,
-    }), t("已下发"));
-    if (!ceiling?.id) return;
+    const consumer = (consumers.data?.items ?? []).find((c) => c.id === picked);
+    if (!consumer || !drafts.length || !connectionId) return;
+    const assetIds = drafts.map((d) => d.asset_id);
+    const listed = await act(() => get<Page<Ceiling>>("/grant-ceilings"));
+    const existingGrants = await act(() => get<Page<Grant>>("/grants"));
+    if (!listed || !existingGrants) return;
     const env = String(connForm.getFieldValue("env") || "test");
+    let ceilingId = coveringCeiling(listed.items, consumer.company_id, assetIds, 2)?.id;
+    const reused = Boolean(ceilingId);
+    if (!ceilingId) {
+      const created = await act(() => post<{ id: string }>("/grant-ceilings", {
+        company_id: consumer.company_id,
+        asset_set: { asset_ids: assetIds },
+        max_classification: 2,
+      }));
+      if (!created?.id) return;
+      ceilingId = created.id;
+    }
     const expires = new Date(Date.now() + 180 * 24 * 3600 * 1000).toISOString();
     for (const d of drafts) {
+      if (alreadyGranted(existingGrants.items, d.asset_id, consumer.id, env)) continue;
       const grant = await act(() => post("/grants", {
         asset_id: d.asset_id,
-        ceiling_id: ceiling.id,
+        ceiling_id: ceilingId,
         grantee_type: "consumer",
         grantee_id: consumer.id,
         env,
@@ -503,7 +588,60 @@ export function EasyConnectPage() {
       }));
       if (!grant) return;
     }
-    setShelfMsg(t("授权已写好。审批通过并在资产页发布后，让工作台刷新工具列表。测试环境全量时，最少调用次数填 0。"));
+    rememberConsumer(connectionId, consumer.id);
+    setShelfMsg(reused
+      ? (env === "test"
+        ? t("已沿用现有授权上限。测试环境在两位负责人通过后，点「测试环境全量」。")
+        : t("已沿用现有授权上限。正式环境仍到资产页发布。"))
+      : (env === "test"
+        ? t("这些工具还不在授权上限里，已新建一条。测试环境在两位负责人通过后，点「测试环境全量」。")
+        : t("这些工具还不在授权上限里，已新建一条。正式环境仍到资产页发布。")));
+  };
+
+  /** 测试环境：审批已通过时，灰度后立刻全量（最少调用次数 0）。正式环境不走这里。 */
+  const releaseTest = async () => {
+    const drafts = result?.drafts ?? [];
+    const companyId = String(connForm.getFieldValue("company_id") || "");
+    if (!drafts.length || !companyId) return;
+    const exposure = ["rest", "mcp"];
+    const next = new Map<string, string>();
+    for (const d of drafts) {
+      const detail = await act(() => get<{ state: string }>(`/versions/${d.version_id}`));
+      if (!detail) return;
+      let state = detail.state;
+      if (state === "approved") {
+        const started = await act(() => post<{ release_id?: string }>(`/versions/${d.version_id}/canary`, {
+          env: "test",
+          scope: { company_ids: [companyId] },
+          exposure,
+          min_calls: 0,
+        }));
+        if (!started) return;
+        state = "canary";
+      }
+      if (state === "canary") {
+        const promoted = await act(() => post<{ passed: boolean; calls?: number; error_rate?: number }>(
+          `/versions/${d.version_id}/promote`,
+          { env: "test", scope: { group: true }, exposure, min_calls: 0 },
+        ));
+        if (!promoted) return;
+        if (!promoted.passed) {
+          setShelfMsg(t("全量未通过：调用 {0} 次，错误率 {1}", [String(promoted.calls ?? 0), String(promoted.error_rate ?? 0)]));
+          return;
+        }
+        state = "active";
+      }
+      if (state !== "active") {
+        setShelfMsg(t("还没审批完（当前 {0}）。两位负责人通过后再点。", [state]));
+        return;
+      }
+      next.set(d.version_id, state);
+    }
+    setResult((prev) => prev ? {
+      ...prev,
+      drafts: (prev.drafts ?? []).map((d) => ({ ...d, state: next.get(d.version_id) ?? d.state })),
+    } : prev);
+    setShelfMsg(t("测试环境已全量。让工作台刷新工具列表。"));
   };
 
   return (
@@ -739,7 +877,7 @@ export function EasyConnectPage() {
 
       {step === 2 && (
         <Space direction="vertical" style={{ width: "100%" }} size="middle">
-          <Alert type="info" showIcon message={t("这里只登记查询。会改数据的接口先不要加。")} />
+          <Alert type="info" showIcon message={t("查询直接添加。会改数据的接口要回答下面三句：会不会改数据、失败怎么撤、谁审批。")} />
           {shelfMsg && <Alert type="warning" showIcon message={shelfMsg} />}
           <Space direction="vertical" style={{ width: "100%" }} size={4}>
             <Typography.Text strong>{t("AI 帮我找接口")}</Typography.Text>
@@ -756,7 +894,7 @@ export function EasyConnectPage() {
             {aiNote && <Typography.Text type="secondary">{aiNote}</Typography.Text>}
           </Space>
           {!ops.length && <Typography.Text type="secondary">{t("还没有接口。在下面填写路径后点添加。")}</Typography.Text>}
-          <Form form={opForm} layout="vertical" initialValues={{ method: "GET", data: "$.data" }}>
+          <Form form={opForm} layout="vertical" initialValues={{ method: "GET", data: "$.data", changes_data: "read", approver_role: "business_owner" }}>
             <Space wrap align="start">
               <Form.Item name="title" label={t("给接口起个名字")} rules={[{ required: true }]}>
                 <Input placeholder={t("产量日报")} style={{ width: 180 }} />
@@ -777,6 +915,29 @@ export function EasyConnectPage() {
             <Form.Item name="description" label={t("说明")}>
               <Input placeholder={t("给工作台看的一句话")} style={{ maxWidth: 480 }} />
             </Form.Item>
+            <Form.Item name="changes_data" label={t("会不会改数据")}>
+              <Radio.Group>
+                <Radio value="read">{t("只查询")}</Radio>
+                <Radio value="write">{t("会改数据")}</Radio>
+              </Radio.Group>
+            </Form.Item>
+            {changesData === "write" && (
+              <Space wrap align="start">
+                <Form.Item name="compensation_ref" label={t("失败怎么撤")} extra={t("不选就是撤不了，必须先审批。")}>
+                  <Select allowClear style={{ width: 320 }} placeholder={t("选择用来撤销的已发布 Tool")}
+                    options={(published.data?.items ?? []).flatMap((a) => {
+                      const ref = publishedToolRef(a);
+                      return ref ? [{ value: ref, label: ref }] : [];
+                    })} />
+                </Form.Item>
+                <Form.Item name="approver_role" label={t("谁审批")} rules={[{ required: true }]}>
+                  <Select style={{ width: 180 }} options={[
+                    { value: "business_owner", label: t("业务负责人") },
+                    { value: "data_owner", label: t("数据负责人") },
+                  ]} />
+                </Form.Item>
+              </Space>
+            )}
             <Button type="link" style={{ paddingLeft: 0 }} onClick={() => setShowAdvanced((v) => !v)}>
               {showAdvanced ? t("收起高级") : t("高级：成功条件和数据位置")}
             </Button>
@@ -790,7 +951,12 @@ export function EasyConnectPage() {
                 </Form.Item>
               </Space>
             )}
-            <Button onClick={() => void addOp()}>{t("添加接口")}</Button>
+            <Space>
+              <Button onClick={() => void addOp()}>{t("添加接口")}</Button>
+              <Button onClick={() => setTryQueue(ops.filter((o) => !o.passed && Object.values(o.params).every((v) => String(v).trim())).map((o) => o.key))}>
+                {t("点测全部")}
+              </Button>
+            </Space>
           </Form>
           <Table
             rowKey="key"
@@ -811,6 +977,22 @@ export function EasyConnectPage() {
               { title: t("操作名"), dataIndex: "operation", render: (v) => <Typography.Text code>{v}</Typography.Text> },
               { title: t("方法"), dataIndex: "method", render: (v) => <Tag>{v}</Tag> },
               { title: t("路径"), dataIndex: "path", render: (v) => <Typography.Text code>{v}</Typography.Text> },
+              {
+                title: t("个人信息"),
+                key: "pii",
+                render: (_, r) => r.passed ? (
+                  <Radio.Group size="small" value={r.pii === null ? undefined : r.pii}
+                    onChange={(e) => {
+                      setPiiAck(false);
+                      setOps((prev) => prev.map((o) => (
+                        o.key === r.key
+                          ? { ...o, pii: e.target.value as boolean, classification: e.target.value ? classLevel : o.classification }
+                          : o
+                      )));
+                    }}
+                    options={[{ value: false, label: t("不含") }, { value: true, label: t("含") }]} />
+                ) : <Typography.Text type="secondary">—</Typography.Text>,
+              },
               {
                 title: t("参数值"),
                 key: "params",
@@ -839,6 +1021,21 @@ export function EasyConnectPage() {
               ),
             }}
           />
+          {ops.some((o) => o.selected && o.pii) && (
+            <Space direction="vertical">
+              <Typography.Text>{t("含个人信息。请确认密级，这类接口不走快速通道。")}</Typography.Text>
+              <Select style={{ width: 160 }} value={classLevel}
+                onChange={(level: number) => {
+                  setClassLevel(level);
+                  setOps((prev) => prev.map((o) => (o.selected && o.pii ? { ...o, classification: level } : o)));
+                }}
+                options={[1, 2, 3, 4].map((n) => ({ value: n, label: t("密级 {0}", [String(n)]) }))} />
+              <label>
+                <input type="checkbox" checked={piiAck} onChange={(e) => setPiiAck(e.target.checked)} />
+                {" "}{t("我已确认密级，可以生成草稿")}
+              </label>
+            </Space>
+          )}
           <Space>
             <Button onClick={() => setStep(1)}>{t("上一步")}</Button>
             <Button type="primary" onClick={() => void persist()} disabled={!ops.some((o) => o.selected)}>
@@ -883,7 +1080,19 @@ export function EasyConnectPage() {
             <Button type="primary" disabled={!consumerId} onClick={() => consumerId && void giveToWorkbench(consumerId)}>
               {t("发给工作台")}
             </Button>
+            {(envWatch ?? "test") === "test" && has("platform_admin") && (
+              <Button onClick={() => void releaseTest()}>{t("测试环境全量")}</Button>
+            )}
           </Space>
+          {(envWatch ?? "test") === "test" ? (
+            <Typography.Text type="secondary">
+              {t("同一系统会记住上次的工作台。测试环境在审批通过后点「测试环境全量」，不用再去资产页。含个人信息或会改数据的工具不走快速通道，仍要两位负责人分别通过。")}
+            </Typography.Text>
+          ) : (
+            <Typography.Text type="secondary">
+              {t("正式环境不在这里发布。审批通过后到资产页做灰度和全量。")}
+            </Typography.Text>
+          )}
           <Typography.Paragraph>
             <Link to="/approvals">{t("去审批待办")}</Link>
             {" · "}

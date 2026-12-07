@@ -68,6 +68,7 @@ class Grant(BaseModel):
     id: str | None = None
     ceiling_id: str | None = None
     company_id: str | None = None
+    status: str | None = None
 
 
 class GrantCeiling(BaseModel):

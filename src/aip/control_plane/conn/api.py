@@ -13,6 +13,7 @@ from sqlalchemy import select
 from aip.connectors.credentials import OpenBaoSecretStore, SecretStore
 from aip.control_plane.conn import schemas as out
 from aip.control_plane.conn import service as svc
+from aip.control_plane.conn import sql_catalog
 from aip.control_plane.conn import sql_templates as sql_tpl
 from aip.control_plane.iam.api import ActorDep, DbDep
 from aip.libs.common.config import get_settings
@@ -48,15 +49,35 @@ class ConnectorIn(BaseModel):
     burst: int = Field(default=40, ge=1)
 
 
+class SqlParamIn(BaseModel):
+    name: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
+    type: Literal["string", "integer", "number", "boolean"] = "string"
+    required: bool = True
+
+
 class SqlTemplateIn(BaseModel):
     template_key: str = Field(pattern=r"^[a-z][a-z0-9_]{1,63}$")
     engine: Literal["postgres", "mysql"]
     statement: str = Field(min_length=8, max_length=20000)
     param_schema: dict[str, Any] = Field(default_factory=dict)
+    params: list[SqlParamIn] | None = None
     max_rows: int = Field(default=200, ge=1, le=1000)
     statement_timeout_ms: int = Field(default=5000, ge=100, le=60000)
     explain_cost_cap: float | None = None
     output_field_whitelist: list[str] = Field(default_factory=list)
+
+
+class SqlColumnNoteIn(BaseModel):
+    business_name: str = Field(default="", max_length=80)
+    filterable: bool = False
+    sensitive: bool = False
+
+
+class SqlPromoteIn(BaseModel):
+    domain: str = Field(pattern=r"^[a-z][a-z0-9_]*$")
+    system: str = Field(pattern=r"^[a-z][a-z0-9_]*$")
+    title: str = Field(min_length=1, max_length=64)
+    description: str = Field(min_length=20, max_length=2000)
 
 
 class SqlTemplateTryIn(BaseModel):
@@ -272,6 +293,36 @@ def router() -> APIRouter:
     async def activate_sql_template(id: uuid.UUID, actor: ActorDep, db: DbDep, request: Request) -> dict[str, Any]:
         async with db.tx(actor.db_scope()) as conn:
             return await sql_tpl.activate_template(conn, actor, _secrets(request), id)
+
+    @r.post(
+        f"{V}/sql-templates/{{id}}/promote",
+        operation_id="promoteSqlTemplate",
+        status_code=201,
+    )
+    async def promote_sql_template(id: uuid.UUID, body: SqlPromoteIn, actor: ActorDep, db: DbDep) -> dict[str, Any]:
+        async with db.tx(actor.db_scope()) as conn:
+            return await sql_tpl.promote_template(conn, actor, id, body.model_dump())
+
+    @r.post(
+        f"{V}/connector-instances/{{id}}/sql-catalog/refresh",
+        operation_id="refreshSqlCatalog",
+    )
+    async def refresh_sql_catalog(id: uuid.UUID, actor: ActorDep, db: DbDep, request: Request) -> dict[str, Any]:
+        async with db.tx(actor.db_scope()) as conn:
+            return await sql_catalog.refresh_catalog(conn, actor, _secrets(request), id)
+
+    @r.get(f"{V}/connector-instances/{{id}}/sql-catalog", operation_id="listSqlCatalog")
+    async def list_sql_catalog(id: uuid.UUID, actor: ActorDep, db: DbDep) -> dict[str, Any]:
+        async with db.tx(actor.db_scope()) as conn:
+            items = await sql_catalog.list_catalog(conn, actor, id)
+        return {"items": items, "next_cursor": None, "has_more": False}
+
+    @r.put(f"{V}/sql-catalog/{{id}}", operation_id="updateSqlColumnNote")
+    async def update_sql_column_note(
+        id: uuid.UUID, body: SqlColumnNoteIn, actor: ActorDep, db: DbDep
+    ) -> dict[str, Any]:
+        async with db.tx(actor.db_scope()) as conn:
+            return await sql_catalog.update_note(conn, actor, id, body.model_dump())
 
     @r.get(
         f"{V}/upstream-mcp-sources",

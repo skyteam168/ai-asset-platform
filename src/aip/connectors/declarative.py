@@ -86,6 +86,9 @@ class DeclarativeConnector:
         body = None
         if "body" in req:
             body = json.loads(_render(env, json.dumps(req["body"], ensure_ascii=False), variables))
+            # 有的下游把空字符串当成“等于空”，未填写的筛选项必须不出现在请求里。
+            if req.get("omit_empty") and isinstance(body, dict):
+                body = {k: v for k, v in body.items() if v != ""}
         if ctx.idempotency_key:
             headers["Idempotency-Key"] = ctx.idempotency_key
         for attempt in (1, 2):  # 401 刷新凭据后最多重试一次

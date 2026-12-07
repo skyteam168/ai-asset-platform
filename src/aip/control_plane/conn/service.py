@@ -500,6 +500,9 @@ async def delete_connector_instance(conn: AsyncConnection, actor: Actor, instanc
     if inst is None:
         raise PlatformError(ErrorCode.NOT_FOUND, "连接器实例不存在或不可见")
     await conn.execute(
+        text("DELETE FROM conn.sql_catalog_column WHERE connector_instance_id = :i"), {"i": instance_id}
+    )
+    await conn.execute(
         text("DELETE FROM conn.sql_query_template WHERE connector_instance_id = :i"), {"i": instance_id}
     )
     await conn.execute(connector_instance.delete().where(connector_instance.c.id == instance_id))

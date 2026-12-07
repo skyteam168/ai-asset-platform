@@ -73,6 +73,7 @@ interface CostRow {
 
 function CostShare() {
   const [groupBy, setGroupBy] = useState<"company" | "consumer" | "asset">("company");
+  const consumers = useLoad(() => get<Page<{ id: string; client_id: string }>>("/consumers"), []);
   const report = useLoad(
     () =>
       get<{ from_day: string; to_day: string; group_by: string; items: CostRow[] }>(
@@ -108,7 +109,9 @@ function CostShare() {
         locale={{ emptyText: t("这段时间没有调用") }}
         columns={[
           { title: dimTitle, dataIndex: "dim", render: (v: string) => (
-            groupBy === "company" ? <OrgName id={v} /> : <Typography.Text code>{v.slice(0, 8)}</Typography.Text>
+            groupBy === "company"
+              ? <OrgName id={v} />
+              : <Typography.Text code>{groupBy === "consumer" ? (consumers.data?.items.find((c) => c.id === v)?.client_id ?? v.slice(0, 8)) : v.slice(0, 8)}</Typography.Text>
           ) },
           ...(groupBy !== "company"
             ? [{ title: t("公司"), dataIndex: "company_id" as const, render: (v: string | null) => (v ? <OrgName id={v} /> : "-") }]
@@ -251,6 +254,9 @@ function Rules() {
 function Usage() {
   const [days, setDays] = useState(7);
   const usage = useLoad(() => get<{ items: UsageRow[] }>(`/usage${query({ days })}`), [days]);
+  const consumers = useLoad(() => get<Page<{ id: string; client_id: string }>>("/consumers"), []);
+  const nameOf = (id: string | null) =>
+    (id && consumers.data?.items.find((consumer) => consumer.id === id)?.client_id) || (id ?? "-").slice(0, 8);
   return (
     <>
       <Space style={{ marginBottom: 12 }}>
@@ -263,7 +269,7 @@ function Usage() {
         columns={[
           { title: t("日期"), dataIndex: "day" },
           { title: t("公司"), dataIndex: "company_id", render: (v: string) => <OrgName id={v} /> },
-          { title: t("消费方"), dataIndex: "consumer_id", render: (v: string | null) => <Typography.Text code>{(v ?? "-").slice(0, 8)}</Typography.Text> },
+          { title: t("消费方"), dataIndex: "consumer_id", render: (v: string | null) => <Typography.Text code>{nameOf(v)}</Typography.Text> },
           { title: t("能力"), dataIndex: "capability_id" },
           { title: t("调用"), dataIndex: "calls", sorter: (a, b) => a.calls - b.calls },
           { title: t("失败"), dataIndex: "failed", render: (v: number, r) => (v ? <Typography.Text type="danger">{v}（{Math.round((v / r.calls) * 100)}%）</Typography.Text> : 0) },

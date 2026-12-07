@@ -20,9 +20,38 @@ from aip.libs.common.errors import ErrorCode, PlatformError
 from aip.libs.common.ids import new_id, utcnow
 from aip.libs.dbclient.pool import open_connection
 
+_PARAM_TYPES = frozenset({"string", "integer", "number", "boolean"})
+_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
+
 
 def _manage(actor: Actor) -> None:
     actor.require(actor.has("platform_admin") or actor.has("asset_developer"), "需要平台管理员或资产开发者")
+
+
+def schema_from_param_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """把编写台上的参数行收成 JSON Schema，调用方不用手写 schema。"""
+    properties: dict[str, Any] = {}
+    required: list[str] = []
+    for row in rows:
+        name = str(row.get("name") or "")
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name):
+            raise PlatformError(ErrorCode.INVALID_ARGUMENT, f"非法参数名 {name}")
+        typ = str(row.get("type") or "string")
+        if typ not in _PARAM_TYPES:
+            raise PlatformError(ErrorCode.INVALID_ARGUMENT, f"参数 {name} 的类型不支持")
+        properties[name] = {"type": typ}
+        if row.get("required", True):
+            required.append(name)
+    return {"type": "object", "properties": properties, "required": required}
+
+
+def apply_param_rows(body: dict[str, Any]) -> dict[str, Any]:
+    rows = body.get("params")
+    if not rows:
+        return body
+    if not isinstance(rows, list):
+        raise PlatformError(ErrorCode.INVALID_ARGUMENT, "params 必须是数组")
+    return {**body, "param_schema": schema_from_param_rows(rows)}
 
 
 async def _instance(conn: AsyncConnection, instance_id: uuid.UUID) -> Any:
@@ -47,6 +76,7 @@ async def create_template(
     body: dict[str, Any],
 ) -> dict[str, Any]:
     _manage(actor)
+    body = apply_param_rows(body)
     inst = await _instance(conn, instance_id)
     assert_readonly_sql(str(body["statement"]))
     if inst.get("system_connection_id"):
@@ -117,6 +147,7 @@ async def update_template(
     conn: AsyncConnection, actor: Actor, template_id: uuid.UUID, body: dict[str, Any]
 ) -> dict[str, Any]:
     _manage(actor)
+    body = apply_param_rows(body)
     cur = await get_template(conn, template_id)
     if "statement" in body:
         assert_readonly_sql(str(body["statement"]))
@@ -256,6 +287,80 @@ async def try_template(
     return {"row_count": len(rows), "sample": rows[:5]}
 
 
+async def promote_template(
+    conn: AsyncConnection,
+    actor: Actor,
+    template_id: uuid.UUID,
+    body: dict[str, Any],
+) -> dict[str, Any]:
+    """把认过的模板定稿成只读 Tool 草稿，沿用已有 sql_readonly 实例。"""
+    from aip.control_plane.registry import service as registry
+
+    _manage(actor)
+    tpl = await get_template(conn, template_id)
+    domain = str(body["domain"]).strip()
+    system = str(body["system"]).strip()
+    if not _NAME.match(domain) or not _NAME.match(system):
+        raise PlatformError(ErrorCode.INVALID_ARGUMENT, "domain / system 须为小写标识段")
+    title = str(body["title"]).strip()[:64]
+    description = str(body["description"]).strip()
+    if len(description) < 20:
+        raise PlatformError(ErrorCode.INVALID_ARGUMENT, "说明至少 20 字")
+    inst = await _instance(conn, uuid.UUID(str(tpl["connector_instance_id"])))
+    props = (tpl.get("param_schema") or {}).get("properties") or {}
+    required = list((tpl.get("param_schema") or {}).get("required") or [])
+    sensitive = (
+        await conn.execute(
+            text(
+                "SELECT column_name FROM conn.sql_catalog_column "
+                "WHERE connector_instance_id = :iid AND sensitive = true"
+            ),
+            {"iid": inst["id"]},
+        )
+    ).scalars().all()
+    mentioned = [str(name) for name in sensitive if re.search(rf"\b{re.escape(str(name))}\b", str(tpl["statement"]))]
+    spec: dict[str, Any] = {
+        "capability_id": f"{domain}.{system}.{tpl['template_key']}",
+        "domain": domain,
+        "name": title or tpl["template_key"],
+        "description": description[:2000],
+        "input_schema": {
+            "type": "object",
+            "properties": props,
+            "required": required,
+        },
+        "output_schema": {"type": "object"},
+        "connector_ref": {"connector": inst["name"], "operation": tpl["template_key"]},
+        "risk_level": "read",
+        "timeout": {"connect_ms": 2000, "read_ms": int(tpl["statement_timeout_ms"]), "deadline_ms": 12000},
+        "data_classification": 2,
+        "identity_mode": "service_account",
+        "confirm_policy": "auto",
+        "app_identity_allowed": True,
+    }
+    if mentioned:
+        spec["pii_fields"] = mentioned
+    aid = await registry.create_asset(
+        conn,
+        actor,
+        type_="tool",
+        name=spec["capability_id"],
+        owner_org_id=uuid.UUID(str(inst["company_id"])),
+        classification=2,
+    )
+    vid = await registry.create_version(conn, actor, aid, "0.1.0", spec)
+    return {
+        "drafts": [
+            {
+                "asset_id": str(aid),
+                "version_id": str(vid),
+                "capability_id": spec["capability_id"],
+                "state": "draft",
+            }
+        ]
+    }
+
+
 def _out(r: Any) -> dict[str, Any]:
     d = dict(r)
     for k, v in list(d.items()):
@@ -263,4 +368,6 @@ def _out(r: Any) -> dict[str, Any]:
             d[k] = str(v)
         elif hasattr(v, "isoformat"):
             d[k] = v.isoformat()
+        elif k in ("param_schema", "output_field_whitelist") and isinstance(v, str):
+            d[k] = json.loads(v)
     return d

@@ -6,7 +6,7 @@ import uuid
 from collections import defaultdict
 from typing import Any
 
-from sqlalchemy import and_, select
+from sqlalchemy import and_, false, select
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from aip.control_plane.conn import service as conn_svc
@@ -40,14 +40,30 @@ def _stage(
     return None
 
 
+async def _active_company_ids(conn: AsyncConnection) -> set[uuid.UUID]:
+    """停用公司不再出现在运营概览，避免和组织树看到的公司不一致。"""
+    rows = (
+        await conn.execute(
+            select(iam_t.org_unit.c.id).where(
+                and_(iam_t.org_unit.c.type == "company", iam_t.org_unit.c.status == "active")
+            )
+        )
+    ).all()
+    return {r[0] for r in rows}
+
+
 async def access_pipeline(conn: AsyncConnection) -> dict[str, Any]:
     """汇总 type=tool 资产的接入进度（受 RLS / actor.db_scope 约束）。"""
+    active_companies = await _active_company_ids(conn)
     assets = (
         await conn.execute(select(t.asset).where(t.asset.c.type == "tool").order_by(t.asset.c.created_at.desc()))
     ).mappings().all()
+    active_conn = and_(
+        conn_svc.system_connection.c.status == "active",
+        conn_svc.system_connection.c.company_id.in_(active_companies) if active_companies else false(),
+    )
     if not assets:
-        active = conn_svc.system_connection.c.status == "active"
-        n_conn = len((await conn.execute(select(conn_svc.system_connection.c.id).where(active))).all())
+        n_conn = len((await conn.execute(select(conn_svc.system_connection.c.id).where(active_conn))).all())
         return {"totals": _empty_counts(), "active_connections": n_conn, "by_company": []}
 
     asset_ids = [r["id"] for r in assets]
@@ -106,7 +122,7 @@ async def access_pipeline(conn: AsyncConnection) -> dict[str, Any]:
         if stage is None:
             continue
         cid = a["company_id"]
-        if cid is None:
+        if cid is None or cid not in active_companies:
             continue
         summ = list_enrich.summary_from_spec(ver.get("spec") if ver and isinstance(ver.get("spec"), dict) else {})
         cname = summ.get("connector")
@@ -135,9 +151,8 @@ async def access_pipeline(conn: AsyncConnection) -> dict[str, Any]:
             }
         )
 
-    # 顺带给出连接数（便于运营看「有连接但无草稿」）
-    active = conn_svc.system_connection.c.status == "active"
-    conn_count = (await conn.execute(select(conn_svc.system_connection.c.id).where(active))).all()
+    # 只计仍在启用公司下的连接
+    conn_count = (await conn.execute(select(conn_svc.system_connection.c.id).where(active_conn))).all()
 
     return {
         "totals": totals,
