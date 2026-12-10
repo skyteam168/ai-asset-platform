@@ -72,3 +72,36 @@ async def test_without_omit_empty_keeps_blank_filters() -> None:
 
     await _connector(False).execute("q", {"fdrq": "2026-12-01"}, _ctx(httpx.MockTransport(handler)))
     assert seen["body"] == {"fdrq": "2026-12-01", "styleno": "", "skip": 1}
+
+
+@pytest.mark.asyncio
+async def test_form_body_keeps_blank_fields() -> None:
+    seen: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["type"] = request.headers.get("content-type", "")
+        seen["body"] = request.content.decode("utf-8")
+        return httpx.Response(200, json={"total": 0, "rows": []})
+
+    connector = DeclarativeConnector(
+        "t",
+        {
+            "operations": [
+                {
+                    "operation": "q",
+                    "mode": "read",
+                    "request": {
+                        "method": "POST",
+                        "path": "/search",
+                        "body_encoding": "form",
+                        "body": {"Hyh": "{{ args.hyh }}", "Hh": "{{ args.hh | default('') }}"},
+                    },
+                    "response": {"data": "$", "fields": {"total": "$.total", "items": "$.rows"}},
+                }
+            ]
+        },
+    )
+    await connector.execute("q", {"hyh": "NK1"}, _ctx(httpx.MockTransport(handler)))
+    assert "application/x-www-form-urlencoded" in seen["type"]
+    assert "Hyh=NK1" in seen["body"]
+    assert "Hh=" in seen["body"]

@@ -91,6 +91,11 @@ class DeclarativeConnector:
                 body = {k: v for k, v in body.items() if v != ""}
         if ctx.idempotency_key:
             headers["Idempotency-Key"] = ctx.idempotency_key
+        encoding = str(req.get("body_encoding") or "json").lower()
+        if body is not None and encoding == "form" and not isinstance(body, dict):
+            raise PlatformError(ErrorCode.INVALID_ARGUMENT, "form 请求体必须是对象")
+        if encoding not in ("json", "form"):
+            raise PlatformError(ErrorCode.INVALID_ARGUMENT, f"不支持的 body_encoding: {encoding}")
         for attempt in (1, 2):  # 401 刷新凭据后最多重试一次
             auth = await self.credentials.headers(ctx.http) if self.credentials else {}
             try:
@@ -100,7 +105,8 @@ class DeclarativeConnector:
                         path,
                         params=query,
                         headers={**headers, **auth},
-                        json=body,
+                        json=body if encoding == "json" else None,
+                        data=body if encoding == "form" else None,
                         timeout=max(ctx.require_time(), 0.05),
                     )
             except Exception as e:

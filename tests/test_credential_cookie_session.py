@@ -176,6 +176,59 @@ async def test_cookie_probe_hides_secret(php_server: _PhpSessionServer) -> None:
 
 
 @pytest.mark.asyncio
+async def test_cookie_login_accepts_md5_redirect() -> None:
+    """综合分析系统：页面先 MD5 口令，成功时 302 到首页并下发 JSESSIONID。"""
+    import hashlib
+
+    seen: dict[str, str] = {}
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A003
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            form = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True)
+            seen["password"] = (form.get("password") or [""])[0]
+            if seen["password"] != hashlib.md5(b"123", usedforsecurity=False).hexdigest():
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"login")
+                return
+            self.send_response(302)
+            self.send_header("Location", "/cxxt/index.jsp;jsessionid=abc")
+            self.send_header("Set-Cookie", "JSESSIONID=abc; path=/")
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        store = MemorySecretStore({"kv/data/cxxt/test": {"username": "DLGP", "password": "123"}})
+        mgr = CredentialManager(
+            {
+                "mode": "cookie",
+                "path": "/cxxt/login.jsp",
+                "body_encoding": "form",
+                "username_field": "userName",
+                "password_field": "password",
+                "cookie_name": "JSESSIONID",
+                "password_hash": "md5",
+                "success_location": "/cxxt/index.jsp",
+            },
+            "kv/data/cxxt/test",
+            store,
+        )
+        headers = await mgr.headers(lambda: httpx.AsyncClient(base_url=base, timeout=5))
+        assert headers["Cookie"] == "JSESSIONID=abc"
+        assert seen["password"] != "123"
+    finally:
+        server.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_none_mode_no_secret() -> None:
     mgr = CredentialManager({"mode": "none"}, None, MemorySecretStore())
     assert await mgr.headers(lambda: httpx.AsyncClient()) == {}

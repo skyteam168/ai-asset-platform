@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import re
 import secrets
@@ -168,7 +169,7 @@ class CredentialManager:
         async with self._lock:
             if self._token and time.monotonic() < self._expires:
                 return self._token
-            secret = await self.store.get(self.ref or "")
+            secret = _hash_login_password(dict(await self.store.get(self.ref or "")), self.auth)
             self.login_count += 1
             path = str(self.auth.get("path") or "/login")
             if not path.startswith("/"):
@@ -183,9 +184,15 @@ class CredentialManager:
                     r = await c.post(path, data={k: "" if v is None else str(v) for k, v in body.items()})
                 else:
                     raise PlatformError(ErrorCode.INVALID_ARGUMENT, f"不支持的 body_encoding: {encoding}")
-            if r.status_code != 200:
+            redirect = r.status_code in (301, 302, 303, 307, 308)
+            if redirect:
+                expect = str(self.auth.get("success_location") or "")
+                location = r.headers.get("location") or ""
+                if not expect or expect not in location:
+                    raise PlatformError(ErrorCode.DOWNSTREAM_AUTH_EXPIRED, "下游登录未跳转到成功页")
+            elif r.status_code != 200:
                 raise PlatformError(ErrorCode.DOWNSTREAM_AUTH_EXPIRED, "下游登录失败，需人工处理")
-            success_when = self.auth.get("success_when")
+            success_when = None if redirect else self.auth.get("success_when")
             if success_when:
                 try:
                     doc = r.json()
@@ -351,6 +358,19 @@ class CredentialManager:
         """401 后调用；只作废引发 401 的那个令牌，避免并发请求反复作废新令牌。"""
         if token_header_value is None or (self._token and token_header_value.endswith(self._token)):
             self._token, self._expires = None, 0.0
+
+
+def _hash_login_password(secret: dict[str, str], auth: dict[str, Any]) -> dict[str, str]:
+    """登录页在浏览器里先做的口令摘要。只支持 md5，因为老系统页面用的就是它。"""
+    algo = str(auth.get("password_hash") or "").lower()
+    if not algo:
+        return secret
+    if algo != "md5":
+        raise PlatformError(ErrorCode.INVALID_ARGUMENT, "password_hash 只支持 md5")
+    out = dict(secret)
+    raw = str(out.get("password") or "").encode("utf-8")
+    out["password"] = hashlib.md5(raw, usedforsecurity=False).hexdigest()
+    return out
 
 
 def _eval_success(expr: str, doc: Any) -> bool:
