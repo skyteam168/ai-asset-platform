@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
+from html.parser import HTMLParser
 from typing import Any
 
 import httpx
@@ -21,6 +23,165 @@ from aip.libs.common.errors import ErrorCode, PlatformError
 from aip.libs.httpclient import map_error
 
 _EXPR = re.compile(r"^\s*(\$[^\s=!]*)\s*(==|!=)\s*(.+?)\s*$")
+_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+_ZZ_ID = re.compile(r"ZZ[0-9]+")
+_PLAIN = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff._-]")
+_SPACE = re.compile(r"\s+")
+_MAX_IDS = 40
+_MAX_HTML_PAGES = 40
+
+
+def _day(value: Any) -> str:
+    text = str(value).strip()
+    if _DAY.fullmatch(text) is None:
+        raise PlatformError(ErrorCode.INVALID_ARGUMENT, "日期格式应为 yyyy-MM-dd")
+    return text
+
+
+def _plain(value: Any) -> str:
+    """去掉会打断 SQL 字面量的字符，只留下编号里会出现的文字。"""
+    return _PLAIN.sub("", str(value))
+
+
+def _b64(value: Any) -> str:
+    return base64.b64encode(str(value).encode("utf-8")).decode("ascii")
+
+
+def _quoted_ids(value: Any) -> str:
+    if isinstance(value, Undefined) or value is None or str(value).strip() == "":
+        return ""
+    parts = [part.strip() for part in str(value).split(",") if part.strip()]
+    if len(parts) > _MAX_IDS:
+        raise PlatformError(ErrorCode.INVALID_ARGUMENT, f"编号一次最多 {_MAX_IDS} 个")
+    if any(_ZZ_ID.fullmatch(part) is None for part in parts):
+        raise PlatformError(ErrorCode.INVALID_ARGUMENT, "编号格式不正确")
+    return ",".join(f"'{part}'" for part in parts)
+
+
+def _flag(value: Any) -> bool:
+    return str(value or "").strip().lower() in {"1", "true", "yes", "y"}
+
+
+def _plan_args(value: Any) -> dict[str, Any]:
+    if isinstance(value, Undefined) or not isinstance(value, dict):
+        raise PlatformError(ErrorCode.INVALID_ARGUMENT, "查询参数不正确")
+    return value
+
+
+def _org_chosen(args: dict[str, Any]) -> None:
+    if not str(args.get("zz_id") or "").strip() and not str(args.get("cj_zz_id") or "").strip():
+        raise PlatformError(ErrorCode.INVALID_ARGUMENT, "流水线或车间至少填一个")
+
+
+def _plan_where(value: Any) -> str:
+    args = _plan_args(value)
+    _org_chosen(args)
+    exact = _flag(args.get("exact"))
+    chunks = ["1=1 and "]
+    hyh = _plain(args.get("hyh") or "").upper()
+    hh = _plain(args.get("hh") or "").upper()
+    poh = _plain(args.get("poh") or "")
+    if hyh:
+        op = "=" if exact else "like"
+        chunks.append(f" a.hyh {op} '{hyh}' and ")
+    if hh:
+        op = "=" if exact else "like"
+        chunks.append(f" a.hh {op} '{hh}' and ")
+    if poh:
+        op = "=" if exact else "like"
+        chunks.append(f" a.poh {op} '{poh}' and ")
+    order_no = _plain(args.get("order_plan_no") or "")
+    if order_no:
+        if exact:
+            chunks.append(f" ZB.order_plan_no = '{order_no}' and ")
+        else:
+            chunks.append(f" ZB.order_plan_no like '{order_no}◇' and ")
+    chunks.extend(_plan_span("a.Begintime", args.get("begin"), args.get("end"), timed=True))
+    chunks.extend(_plan_span("a.EndTime", args.get("finish_begin"), args.get("finish_end"), timed=True))
+    chunks.extend(_plan_span("c2.rq_zywc", args.get("delivery_begin"), args.get("delivery_end"), timed=False))
+    chunks.extend(_plan_span("zb.ZYSCRQ", args.get("month_begin"), args.get("month_end"), timed=False))
+    style = _plain(args.get("style_code") or "")
+    if style:
+        if exact:
+            chunks.append(f" SUBSTR(ZB.CODE_CPLX, 5, 2) = '{style}' and ")
+        else:
+            chunks.append(f" SUBSTR(ZB.CODE_CPLX, 5, 2) like '{style}◇' and ")
+    done = str(args.get("done") or "").strip()
+    if done == "未完成":
+        chunks.append(" a.jh_wcrq is  null and ")
+    elif done == "已完成":
+        chunks.append(" a.jh_wcrq is not null and ")
+    elif done not in ("", "全部"):
+        raise PlatformError(ErrorCode.INVALID_ARGUMENT, "完成标志应为 未完成、已完成 或 全部")
+    if _flag(args.get("craft")):
+        chunks.append("  a.ifgywc=1 and ")
+    if _flag(args.get("accessory")):
+        chunks.append("  a.ifflxd=1 and ")
+    machine = _plain(args.get("machine") or "")
+    if machine:
+        chunks.append(f"  ZB.mcn_type='{machine}' and ")
+    return _b64("".join(chunks))
+
+
+def _plan_where1(value: Any) -> str:
+    args = _plan_args(value)
+    _org_chosen(args)
+    transfer = _flag(args.get("transfer"))
+    chunks = [" "]
+    if not transfer:
+        for key, column in (("hyh", "jh.hyh"), ("hh", "jh.hh"), ("poh", "jh.poh")):
+            text = _plain(args.get(key) or "")
+            if key in ("hyh", "hh"):
+                text = text.upper()
+            if text:
+                chunks.append(f" {column} like '{text}' and ")
+    if transfer:
+        chunks.extend(_plan_min("jh.begintime", args.get("begin"), args.get("end")))
+        chunks.extend(_plan_min("jh.EndTime", args.get("finish_begin"), args.get("finish_end")))
+    else:
+        chunks.extend(_plan_span("jh.Begintime", args.get("begin"), args.get("end"), timed=True))
+        chunks.extend(_plan_span("jh.EndTime", args.get("finish_begin"), args.get("finish_end"), timed=True))
+        done = str(args.get("done") or "").strip()
+        if done == "未完成":
+            chunks.append(" jh.jh_wcrq is  null and ")
+        elif done == "已完成":
+            chunks.append(" jh.jh_wcrq is not null and ")
+    return _b64("".join(chunks))
+
+
+def _plan_check(value: Any) -> str:
+    args = _plan_args(value)
+    if _flag(args.get("exact")):
+        return "2"
+    if _flag(args.get("transfer")):
+        return "1"
+    return "0"
+
+
+def _plan_span(field: str, start: Any, end: Any, *, timed: bool) -> list[str]:
+    fmt = "'◇Y-◇m-◇d ◇H:◇i:◇s'" if timed else "'◇Y-◇m-◇d'"
+    chunks: list[str] = []
+    if str(start or "").strip():
+        day = _day(start)
+        stamp = f"{day} 00:00:00" if timed else day
+        chunks.append(f" {field}>=date_format('{stamp}',{fmt})  and ")
+    if str(end or "").strip():
+        day = _day(end)
+        stamp = f"{day} 23:59:59" if timed else day
+        chunks.append(f" {field}<=date_format('{stamp}',{fmt})  and ")
+    return chunks
+
+
+def _plan_min(field: str, start: Any, end: Any) -> list[str]:
+    fmt = "'◇Y-◇m-◇d ◇H:◇i:◇s'"
+    chunks: list[str] = []
+    if str(start or "").strip():
+        day = _day(start)
+        chunks.append(f"  min({field}) >= date_format('{day} 00:00:00', {fmt}) and  ")
+    if str(end or "").strip():
+        day = _day(end)
+        chunks.append(f" min({field}) <= date_format('{day} 23:59:59', {fmt}) and ")
+    return chunks
 
 
 def _env(ctx: ExecContext) -> ImmutableSandboxedEnvironment:
@@ -33,6 +194,13 @@ def _env(ctx: ExecContext) -> ImmutableSandboxedEnvironment:
             "min": lambda v, m: max(int(v), int(m)),
             "upper": lambda v: str(v).upper(),
             "external_code": lambda org_id, system: ctx.external_codes.get(system, {}).get(str(org_id), ""),
+            "day": _day,
+            "plain": _plain,
+            "b64": _b64,
+            "quoted_ids": _quoted_ids,
+            "plan_where": _plan_where,
+            "plan_where1": _plan_where1,
+            "plan_check": _plan_check,
         }
     )
     env.globals.clear()
@@ -44,6 +212,60 @@ def _render(env: ImmutableSandboxedEnvironment, template: str, variables: dict[s
         return env.from_string(template).render(**variables)
     except TemplateError as e:
         raise PlatformError(ErrorCode.INVALID_ARGUMENT, "参数映射失败（缺少必需参数）") from e
+
+
+class _HtmlTable(HTMLParser):
+    """把服务端渲染的表格收成行。不执行脚本。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.rows: list[list[str]] = []
+        self._row: list[str] | None = None
+        self._cell: list[str] | None = None
+        self._skip = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        name = tag.lower()
+        if name in ("script", "style"):
+            self._skip += 1
+        elif name == "tr":
+            self._row = []
+        elif name in ("td", "th") and self._row is not None:
+            self._cell = []
+
+    def handle_endtag(self, tag: str) -> None:
+        name = tag.lower()
+        if name in ("script", "style") and self._skip:
+            self._skip -= 1
+        elif name in ("td", "th") and self._cell is not None and self._row is not None:
+            self._row.append(_SPACE.sub(" ", "".join(self._cell)).strip())
+            self._cell = None
+        elif name == "tr" and self._row is not None:
+            self.rows.append(self._row)
+            self._row = None
+
+    def handle_data(self, data: str) -> None:
+        if self._cell is not None and self._skip == 0:
+            self._cell.append(data)
+
+
+def _html_table_rows(raw: bytes, columns: dict[str, str]) -> list[dict[str, str]]:
+    parser = _HtmlTable()
+    parser.feed(raw.lstrip(b"\xef\xbb\xbf").decode("utf-8", errors="replace"))
+    header_at = next((i for i, row in enumerate(parser.rows) if all(label in row for label in columns.values())), None)
+    if header_at is None:
+        raise PlatformError(ErrorCode.DOWNSTREAM_UNAVAILABLE, "下游页面没有预期的表格列")
+    header = parser.rows[header_at]
+    index = {label: header.index(label) for label in columns.values()}
+    items: list[dict[str, str]] = []
+    for row in parser.rows[header_at + 1 :]:
+        item: dict[str, str] = {}
+        for field, label in columns.items():
+            pos = index[label]
+            item[field] = row[pos] if pos < len(row) else ""
+        if any(item.values()):
+            items.append(item)
+    return items
 
 
 def evaluate(expr: str, doc: Any) -> bool:
@@ -81,7 +303,8 @@ class DeclarativeConnector:
         req = mapping["request"]
         path = _render(env, req["path"], variables)
         query = {k: _render(env, v, variables) for k, v in (req.get("query") or {}).items()}
-        query = {k: v for k, v in query.items() if v != ""}
+        if not req.get("keep_blank_query"):
+            query = {k: v for k, v in query.items() if v != ""}
         headers = {k: _render(env, v, variables) for k, v in (req.get("headers") or {}).items()}
         body = None
         if "body" in req:
@@ -96,6 +319,8 @@ class DeclarativeConnector:
             raise PlatformError(ErrorCode.INVALID_ARGUMENT, "form 请求体必须是对象")
         if encoding not in ("json", "form"):
             raise PlatformError(ErrorCode.INVALID_ARGUMENT, f"不支持的 body_encoding: {encoding}")
+        if str(mapping["response"].get("format") or "json") == "html_table":
+            return await self._html_table(mapping, path, query, headers, ctx)
         for attempt in (1, 2):  # 401 刷新凭据后最多重试一次
             auth = await self.credentials.headers(ctx.http) if self.credentials else {}
             try:
@@ -120,6 +345,77 @@ class DeclarativeConnector:
             raise err
         return self._classify(mapping, r)
 
+    async def _html_table(
+        self,
+        mapping: dict[str, Any],
+        path: str,
+        query: dict[str, str],
+        headers: dict[str, str],
+        ctx: ExecContext,
+    ) -> ConnectorResult:
+        """逐页读取服务端渲染的表格，拼成 total + items。只接受 GET。"""
+        req = mapping["request"]
+        if str(req["method"]).upper() != "GET":
+            raise PlatformError(ErrorCode.INVALID_ARGUMENT, "html_table 只支持 GET")
+        raw_columns = mapping["response"].get("columns")
+        if not isinstance(raw_columns, dict) or not raw_columns:
+            raise PlatformError(ErrorCode.INVALID_ARGUMENT, "html_table 需要 columns 表头映射")
+        columns = {str(field): str(label) for field, label in raw_columns.items()}
+        if any(not label for label in columns.values()):
+            raise PlatformError(ErrorCode.INVALID_ARGUMENT, "html_table 需要 columns 表头映射")
+        page_param = str(mapping["response"].get("page_param") or "")
+        max_pages = int(mapping["response"].get("max_pages") or 1)
+        if max_pages < 1 or max_pages > _MAX_HTML_PAGES:
+            raise PlatformError(ErrorCode.INVALID_ARGUMENT, f"html_table 页数上限是 {_MAX_HTML_PAGES}")
+        unique_by = mapping["response"].get("unique_by")
+        unique = str(unique_by) if unique_by else ""
+        if unique and unique not in columns:
+            raise PlatformError(ErrorCode.INVALID_ARGUMENT, "unique_by 必须是 columns 里的字段")
+        items: list[dict[str, str]] = []
+        seen: set[str] = set()
+        status = 200
+        assert ctx.http is not None
+        async with ctx.http() as client:
+            for page in range(1, max_pages + 1):
+                params = dict(query)
+                if page_param:
+                    params[page_param] = str(page)
+                auth = await self.credentials.headers(ctx.http) if self.credentials else {}
+                try:
+                    response = await client.request(
+                        "GET",
+                        path,
+                        params=params,
+                        headers={**headers, **auth},
+                        timeout=max(ctx.require_time(), 0.05),
+                    )
+                except Exception as e:
+                    raise map_error(e) from e
+                err = http_status_error(response.status_code)
+                if err is not None:
+                    raise err
+                status = response.status_code
+                batch = _html_table_rows(response.content, columns)
+                if unique:
+                    label = columns[unique]
+                    batch = [row for row in batch if row.get(unique) not in ("", label)]
+                if not batch:
+                    break
+                added = 0
+                for row in batch:
+                    if unique:
+                        key = row[unique]
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                    items.append(row)
+                    added += 1
+                if added == 0 or not page_param:
+                    break
+                if page == max_pages:
+                    raise PlatformError(ErrorCode.DOWNSTREAM_UNAVAILABLE, "下游表格页数超过上限")
+        return ConnectorResult(data={"total": len(items), "items": items}, status_code=status)
+
     def _classify(self, mapping: dict[str, Any], r: httpx.Response) -> ConnectorResult:
         # 老 PHP 常带 UTF-8 BOM；统一剥 BOM 再解析
         raw = r.content.lstrip(b"\xef\xbb\xbf")
@@ -142,7 +438,10 @@ class DeclarativeConnector:
         fields = resp.get("fields")
         if fields:
             values = [{k: first(p, v) for k, p in fields.items()} for v in values]
-        data: Any = values if "[*]" in resp["data"] else (values[0] if values else None)
+        if resp.get("wrap") == "items":
+            data: Any = {"items": values}
+        else:
+            data = values if "[*]" in resp["data"] else (values[0] if values else None)
         cursor = None
         if resp.get("next_cursor"):
             nxt = first(resp["next_cursor"], doc)

@@ -71,10 +71,49 @@
         },
         "next_cursor": {
           "type": "string"
+        },
+        "format": {
+          "enum": ["json", "html_table"]
+        },
+        "columns": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "page_param": {
+          "type": "string",
+          "minLength": 1
+        },
+        "max_pages": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 40
+        },
+        "unique_by": {
+          "type": "string",
+          "minLength": 1
         }
       },
-      "required": [
-        "data"
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "html_table"
+              }
+            },
+            "required": ["format"]
+          },
+          "then": {
+            "required": ["columns"]
+          },
+          "else": {
+            "required": ["data"]
+          }
+        }
       ],
       "additionalProperties": false
     },
